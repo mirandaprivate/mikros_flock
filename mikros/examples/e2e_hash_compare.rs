@@ -6,6 +6,8 @@
 pub(crate) mod e2e_common;
 #[path = "e2e_common/hash_fixture.rs"]
 pub(crate) mod hash_fixture;
+#[path = "e2e_common/spartan_export.rs"]
+mod spartan_export;
 #[path = "e2e_common/hash_mikros.rs"]
 pub(crate) mod hash_mikros;
 #[path = "e2e_common/hash_multiple_fri.rs"]
@@ -368,6 +370,15 @@ fn public_mutations(f: &HashFixture) -> Vec<(String, Vec<F128>)> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     run_with_args(env::args().skip(1).collect())
+}
+
+pub(crate) fn run_binaryspartan_sha256(args: Vec<String>) -> Result<(), Box<dyn Error>> {
+    if let [option, path] = args.as_slice() {
+        if option == "--export-fixture" {
+            return spartan_export::sha256(std::path::Path::new(path));
+        }
+    }
+    run_with_args(args)
 }
 
 pub(crate) fn run_with_args(args: Vec<String>) -> Result<(), Box<dyn Error>> {

@@ -32,7 +32,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     env,
+    fs::File,
     io::{self, Write},
+    path::Path,
     time::Instant,
 };
 
@@ -260,7 +262,11 @@ fn pcs_claims(
     ])
 }
 
-fn prove(s: &flock_r1cs::Setup<'_>, z: Vec<F128>) -> Result<(Proof, Value, FsChallenger), String> {
+fn prove(
+    s: &flock_r1cs::Setup<'_>,
+    z: Vec<F128>,
+    grind: bool,
+) -> Result<(Proof, Value, FsChallenger), String> {
     let c = s.circuit;
     let m = c.log_gates + 2;
     let logical_words = (4 * c.n()) / 128;
@@ -270,6 +276,9 @@ fn prove(s: &flock_r1cs::Setup<'_>, z: Vec<F128>) -> Result<(Proof, Value, FsCha
     let (commitment, data) = pcs::commit(&z, &s.params);
     let commit_ms = ms(t);
     let mut ch = GrindingChallenger::prover(bind(c, &commitment));
+    if !grind {
+        ch = ch.without_grinding();
+    }
     event("online_native_matrix_images");
     let t = Instant::now();
     let [a, b] = flock_r1cs::matrix_images(c, &z);
@@ -356,6 +365,7 @@ fn verify(
     c: &Circuit,
     matrix: &dyn LincheckCircuit,
     p: &Proof,
+    grind: bool,
 ) -> Result<(FsChallenger, Value), String> {
     let log_words = (4 * c.wire_words()).max(1 << 15).ilog2() as usize;
     let registry = fixture::registry(log_words, c.wire_words().ilog2() as usize);
@@ -368,6 +378,9 @@ fn verify(
         return Err("Mikros public R1CS proof shape or PCS parameters".into());
     }
     let mut ch = GrindingChallenger::verifier(bind(c, &p.witness), &p.nonces);
+    if !grind {
+        ch = ch.without_grinding();
+    }
     let t = Instant::now();
     let source =
         hadamard::verify(&p.hadamard, m, &mut ch).map_err(|e| format!("Hadamard replay: {e}"))?;
@@ -393,7 +406,7 @@ fn verify(
     ))
 }
 
-fn run_mikros(c: &Circuit, repetitions: usize, warmups: usize) -> Result<(), String> {
+fn run_mikros(c: &Circuit, repetitions: usize, warmups: usize, grind: bool) -> Result<(), String> {
     let s = flock_r1cs::Setup::new(c)?;
     println!(
         "{}",
@@ -414,7 +427,8 @@ fn run_mikros(c: &Circuit, repetitions: usize, warmups: usize) -> Result<(), Str
         "linear_reduction":"Mikros ordinary IP on binary witness and alpha A^T lambda_A + B^T lambda_B + beta e_const; direct public CSC terminal",
         "linear_input_conversion":"packed binary witness conversion fused into the first native IP fold; no full expanded witness vector",
         "timing_scope":"online witness commit, A/B matrix application, packed Hadamard, public CSC weights, binary first-fold conversion, Mikros ordinary IP and native PCS; fixed matrix setup and witness generation offline; serialization included",
-        "target_features":{"gfni":cfg!(target_feature="gfni"),"avx512f":cfg!(target_feature="avx512f"),"avx512bw":cfg!(target_feature="avx512bw"),"vpclmulqdq":cfg!(target_feature="vpclmulqdq")}})
+        "piop_grinding":grind,
+        "target_features":{"pclmulqdq":cfg!(target_feature="pclmulqdq"),"avx2":cfg!(target_feature="avx2"),"gfni":cfg!(target_feature="gfni"),"avx512f":cfg!(target_feature="avx512f"),"avx512bw":cfg!(target_feature="avx512bw"),"vpclmulqdq":cfg!(target_feature="vpclmulqdq")}})
     );
     io::stdout().flush().map_err(|e| e.to_string())?;
     for iteration in 0..warmups + repetitions {
@@ -434,7 +448,7 @@ fn run_mikros(c: &Circuit, repetitions: usize, warmups: usize) -> Result<(), Str
         );
         let owned = s.witness.clone();
         scratch::clear();
-        let (proof, mut times, mut prover) = prove(&s, owned)?;
+        let (proof, mut times, mut prover) = prove(&s, owned, grind)?;
         let t = Instant::now();
         let encoded = bincode::serialize(&proof).map_err(|e| e.to_string())?;
         let serialization_ms = ms(t);
@@ -444,7 +458,8 @@ fn run_mikros(c: &Circuit, repetitions: usize, warmups: usize) -> Result<(), Str
         event("verify_full_proof");
         let t = Instant::now();
         let decoded: Proof = bincode::deserialize(&encoded).map_err(|e| e.to_string())?;
-        let (mut verifier, verifier_times) = verify(c, &s.matrix, &decoded)?;
+        let deserialization_ms = ms(t);
+        let (mut verifier, verifier_times) = verify(c, &s.matrix, &decoded, grind)?;
         let verify_ms = ms(t);
         if prover.sample_f128() != verifier.sample_f128() {
             return Err("Mikros public R1CS transcript mismatch".into());
@@ -452,7 +467,7 @@ fn run_mikros(c: &Circuit, repetitions: usize, warmups: usize) -> Result<(), Str
         let row = json!({"type":"sample","mode":"single","system":"mikros","log_gates":c.log_gates,
             "gates_per_instance":c.n(),"instances":1,"total_gates":c.n(),"threads":rayon::current_num_threads(),
             "seed":c.seed,"repetition":repetition,"warmup":warmup,"times":times,"verifier_times":verifier_times,
-            "offline_ms":s.offline_ms,"verify_ms":verify_ms,"proof_bytes":encoded.len(),
+            "offline_ms":s.offline_ms,"verify_ms":verify_ms,"deserialization_ms":deserialization_ms,"proof_bytes":encoded.len(),
             "proof_blake3":blake3::hash(&encoded).to_hex().to_string(),"witness_commitment_blake3":digest(&proof.witness),
             "witness_pcs_params":s.params,"verified":true,"transcript_match":true,"pcs_config_match":true,
             "peak_rss_kib":peak_rss_kib,"piop_blake3":times["piop_blake3"],"terminal_claims_blake3":times["terminal_claims_blake3"],
@@ -474,6 +489,93 @@ fn run_mikros(c: &Circuit, repetitions: usize, warmups: usize) -> Result<(), Str
 }
 
 pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
+    run(args, true)
+}
+
+pub fn run_binaryspartan_comparison(args: Vec<String>) -> Result<(), String> {
+    run(args, false)
+}
+
+/// Export the same constraints with columns permuted to Spartan's (w, 1, x)
+/// convention. The unused private column is constrained to zero by the same
+/// identity row that constrained its original padding column.
+fn export_binaryspartan_fixture(c: &Circuit, path: &str) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct SpartanFixture {
+        log_gates: usize,
+        rho: usize,
+        nu: usize,
+        public_output: bool,
+        witness_hex: String,
+        matrix_entries: [usize; 3],
+        fixture_digest: String,
+        matrix_digest: String,
+        witness_digest: String,
+    }
+
+    let n = c.n();
+    let rows = 4 * n;
+    let private = 2 * n;
+    let remap = |column: usize| match column {
+        0 => private,
+        column if column < private => column - 1,
+        column if column == private => private + 1,
+        column if column == private + 1 => private - 1,
+        column => column,
+    };
+    // Stream the public unit entries in canonical order. Matrix C has exactly
+    // one entry per row, including the public and padded coordinates.
+    let file = File::create(Path::new(path).with_extension("r1cs")).map_err(|e| e.to_string())?;
+    let mut matrix_out = io::BufWriter::with_capacity(1 << 20, file);
+    let mut matrix_entries = [0; 3];
+    for (matrix, total) in matrix_entries.iter_mut().enumerate() {
+        for row in 0..rows {
+            let (mut columns, count) = if matrix == 2 {
+                ([row, 0], 1)
+            } else {
+                flock_r1cs::row_columns(c, row, matrix == 0)
+            };
+            for column in &mut columns[..count] {
+                *column = remap(*column);
+            }
+            columns[..count].sort_unstable();
+            for &column in &columns[..count] {
+                let mut record = [0; 8];
+                record[..4].copy_from_slice(&(row as u32).to_le_bytes());
+                record[4..].copy_from_slice(&(column as u32).to_le_bytes());
+                matrix_out.write_all(&record).map_err(|e| e.to_string())?;
+            }
+            *total += count;
+        }
+    }
+    matrix_out.flush().map_err(|e| e.to_string())?;
+    let source = flock_r1cs::witness(c);
+    let mut witness = vec![0u8; private / 8];
+    for column in 1..private {
+        let index = column - 1;
+        witness[index / 8] |= u8::from(fixture::bit(&source, column)) << (index % 8);
+    }
+    let value = SpartanFixture {
+        log_gates: c.log_gates,
+        rho: c.log_gates + 2,
+        nu: c.log_gates + 2,
+        public_output: c.io.lo == 1,
+        witness_hex: witness.iter().map(|byte| format!("{byte:02x}")).collect(),
+        matrix_entries,
+        fixture_digest: c
+            .digest()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+        matrix_digest: flock_r1cs::matrix_digest(c),
+        witness_digest: blake3::hash(fixture::bytes(&source)).to_hex().to_string(),
+    };
+    let mut out = io::BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
+    serde_json::to_writer(&mut out, &value).map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())
+}
+
+fn run(args: Vec<String>, grind: bool) -> Result<(), String> {
     if env::var_os("FLOCK_NO_GRIND").is_some() {
         return Err("FLOCK_NO_GRIND is not supported".into());
     }
@@ -519,10 +621,21 @@ pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
         return Err("all-core pool configuration".into());
     }
     let c = Circuit::new(log_gates, Mode::Single, seed);
+    if !grind {
+        if let Some(index) = args.iter().position(|arg| arg == "--export-fixture") {
+            return export_binaryspartan_fixture(
+                &c,
+                args.get(index + 1).ok_or("missing --export-fixture path")?,
+            );
+        }
+        if system != "mikros" {
+            return Err("BinarySpartan comparison worker only exports or runs Mikros".into());
+        }
+    }
     if system == "flock" {
         flock_r1cs::run(&c, repetitions, warmups)
     } else {
-        run_mikros(&c, repetitions, warmups)
+        run_mikros(&c, repetitions, warmups, grind)
     }
 }
 
@@ -616,10 +729,10 @@ mod tests {
     fn complete_native_pcs_roundtrip_and_tampering() {
         let c = Circuit::new(14, Mode::Single, 97);
         let setup = flock_r1cs::Setup::new(&c).unwrap();
-        let (proof, _, mut pc) = prove(&setup, setup.witness.clone()).unwrap();
+        let (proof, _, mut pc) = prove(&setup, setup.witness.clone(), true).unwrap();
         let encoded = bincode::serialize(&proof).unwrap();
         let proof: Proof = bincode::deserialize(&encoded).unwrap();
-        let (mut vc, _) = verify(&c, &setup.matrix, &proof).unwrap();
+        let (mut vc, _) = verify(&c, &setup.matrix, &proof, true).unwrap();
         assert_eq!(pc.sample_f128(), vc.sample_f128());
         for mutate in 0..9 {
             let mut bad = proof.clone();
@@ -639,13 +752,13 @@ mod tests {
                 _ => bad.witness_pcs.component_values[0] += F128::ONE,
             }
             assert!(
-                verify(&c, &setup.matrix, &bad).is_err(),
+                verify(&c, &setup.matrix, &bad, true).is_err(),
                 "mutation {mutate}"
             );
         }
         let mut wrong_output = c.clone();
         wrong_output.io += F128::ONE;
-        assert!(verify(&wrong_output, &setup.matrix, &proof).is_err());
+        assert!(verify(&wrong_output, &setup.matrix, &proof, true).is_err());
         struct WrongMatrix<'a>(&'a dyn LincheckCircuit);
         impl LincheckCircuit for WrongMatrix<'_> {
             fn n_cols(&self) -> usize {
@@ -667,7 +780,7 @@ mod tests {
                 values
             }
         }
-        assert!(verify(&c, &WrongMatrix(&setup.matrix), &proof).is_err());
+        assert!(verify(&c, &WrongMatrix(&setup.matrix), &proof, true).is_err());
         // Exercise actual invalid assignments, rather than only corrupting a
         // proof transcript: AND output and XOR output.
         for case in 0..2 {
@@ -679,9 +792,9 @@ mod tests {
             } else {
                 invalid[index / 128].hi ^= 1u64 << (bit - 64);
             }
-            if let Ok((invalid_proof, _, _)) = prove(&setup, invalid) {
+            if let Ok((invalid_proof, _, _)) = prove(&setup, invalid, true) {
                 assert!(
-                    verify(&c, &setup.matrix, &invalid_proof).is_err(),
+                    verify(&c, &setup.matrix, &invalid_proof, true).is_err(),
                     "invalid assignment {case}"
                 );
             }
@@ -693,8 +806,8 @@ mod tests {
         zero_c.io = F128::ZERO;
         let zero_setup = flock_r1cs::Setup::new(&zero_c).unwrap();
         let zero_witness = vec![F128::ZERO; zero_setup.witness.len()];
-        let (zero_proof, _, _) = prove(&zero_setup, zero_witness).unwrap();
-        match verify(&zero_c, &zero_setup.matrix, &zero_proof) {
+        let (zero_proof, _, _) = prove(&zero_setup, zero_witness, true).unwrap();
+        match verify(&zero_c, &zero_setup.matrix, &zero_proof, true) {
             Err(error) => assert!(error.starts_with("linear IP replay:"), "{error}"),
             Ok(_) => panic!("zero constant-one witness was accepted"),
         }

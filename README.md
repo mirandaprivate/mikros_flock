@@ -53,6 +53,10 @@ rustup toolchain install nightly-2026-03-21 --profile minimal
 
 ## Experiments
 
+The [BinarySpartan comparison](BinarySpartan/README.md) runs the vendored
+open-magnetar implementation on the same public binary R1CS as Mikros.
+The SHA-256 batch entry also compares FLOCK on the shared circuit.
+
 Each experiment uses `cargo bench` to build and run its complete comparison.
 Use the Cargo profile shown with each command.
 For the hash, Hadamard and single-instance entries, defaults are one thread,

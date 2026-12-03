@@ -87,6 +87,14 @@ name = "circuit_sat_public_matrix"
 harness = false
 
 [[bench]]
+name = "binaryspartan"
+harness = false
+
+[[bench]]
+name = "binaryspartan_sha256"
+harness = false
+
+[[bench]]
 name = "plonk_bitwidth"
 harness = false
 

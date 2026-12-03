@@ -37,6 +37,7 @@
 !/lookup/vendor-source-manifest.json
 !/mikros/binius_switchover_hadamard/upstream-source.json
 !/mikros/qafold/SOURCE_MANIFEST.json
+!/BinarySpartan/reference/vectors/**/*.json
 
 # LaTeX build output
 *.aux
