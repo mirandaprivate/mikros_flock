@@ -9,6 +9,10 @@ use flock_core::{challenger::Challenger, pcs::functional::row_weights};
 use flock_field::{F128, F256Unreduced};
 use mikros::{InnerProductProof, inner_product, weighted_hadamard};
 use mikros_permutation::field::{FastField, SmallField, raw};
+use mikros_permutation::packed::{
+    hadamard_small_evaluations, hadamard_wide_certificate, warmup_hadamard_small,
+    warmup_hadamard_wide,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -302,8 +306,10 @@ pub fn warmup(value_bits: usize) -> Result<()> {
             })
             .clone()
     } else if value_bits <= 16 {
+        warmup_hadamard_small(value_bits);
         domain(value_bits).map(|_| ())
     } else if value_bits < 128 {
+        warmup_hadamard_wide(value_bits);
         wide_domain(value_bits).map(|_| ())
     } else {
         SmallField::for_width(128)
@@ -622,6 +628,19 @@ fn wide_aggregate(a: &[F128], b: &[F128], weights: &[F128], d: &WideDomain) -> V
     evaluations
 }
 
+fn wide_certificate(
+    a: &[F128],
+    b: &[F128],
+    rows: &[[F128; 2]],
+    weights: &[F128],
+    domain: &WideDomain,
+) -> (Vec<F128>, Vec<F128>) {
+    hadamard_wide_certificate(a, b, domain.field.base.bits, rows).unwrap_or_else(|| {
+        let evaluations = wide_aggregate(a, b, weights, domain);
+        (evaluations[..domain.kappa].to_vec(), domain.quotient(&evaluations))
+    })
+}
+
 fn tail_table(bits: usize, rho: &[F128]) -> Box<[[F128; 256]; 16]> {
     let field = SmallField::for_width(bits).unwrap();
     let mut table = Box::new([[F128::ZERO; 256]; 16]);
@@ -778,12 +797,10 @@ fn prove_wide(
     let d = wide_domain(bits)?;
     bind(bits, query, ch);
     let weights = row_weights(&query.rows);
-    let evaluations = wide_aggregate(a, b, &weights, d);
-    let column_claims = evaluations[..d.kappa].to_vec();
+    let (column_claims, quotients) = wide_certificate(a, b, &query.rows, &weights, d);
     if dot(&column_claims, &query.columns) != query.value {
         return Err("wide Hadamard column projection".into());
     }
-    let quotients = d.quotient(&evaluations);
     observe(&column_claims, &quotients, ch);
     let x = loop {
         let x = ch.sample_f128();
@@ -852,7 +869,8 @@ pub fn prove(
     let domain = domain(value_bits)?;
     bind(value_bits, query, ch);
     let weights = row_weights(&query.rows);
-    let evaluations = aggregate(a, b, &weights, domain);
+    let evaluations = hadamard_small_evaluations(a, b, value_bits, &query.rows)
+        .unwrap_or_else(|| aggregate(a, b, &weights, domain));
     let column_claims = evaluations[..domain.kappa].to_vec();
     if dot(&column_claims, &query.columns) != query.value {
         return Err("weighted Hadamard column projection".into());

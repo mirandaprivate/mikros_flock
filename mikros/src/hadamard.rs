@@ -337,6 +337,7 @@ struct SharedBatchTuning {
     tile_rows: usize,
 }
 
+#[cfg(test)]
 impl Default for SharedBatchTuning {
     fn default() -> Self {
         Self {
@@ -354,32 +355,16 @@ std::thread_local! {
     };
 }
 
-fn shared_batch_tuning() -> Result<SharedBatchTuning, Error> {
+fn shared_batch_tuning() -> SharedBatchTuning {
     #[cfg(test)]
     if let Some(tuning) = SHARED_BATCH_OVERRIDE.with(|slot| slot.get()) {
-        return Ok(tuning);
+        return tuning;
     }
-    let enabled = |name| std::env::var_os(name).is_some_and(|value| value == "1");
-    let mut tuning = SharedBatchTuning {
-        wide_pack: enabled("MIKROS_HADAMARD_WIDE_PACK"),
-        group_tiles: std::env::var_os("MIKROS_HADAMARD_GROUP_TILES")
-            .is_none_or(|value| value == "1"),
+    SharedBatchTuning {
+        wide_pack: false,
+        group_tiles: true,
         tile_rows: 2048,
-    };
-    // The tile option does not change or reject the legacy scheduling path.
-    if tuning.group_tiles {
-        if let Ok(value) = std::env::var("MIKROS_HADAMARD_TILE_ROWS") {
-            tuning.tile_rows = value
-                .parse()
-                .map_err(|_| Error::ProofShape("Hadamard tile rows must be 512, 1024, or 2048"))?;
-        }
-        if !matches!(tuning.tile_rows, 512 | 1024 | 2048) {
-            return Err(Error::ProofShape(
-                "Hadamard tile rows must be 512, 1024, or 2048",
-            ));
-        }
     }
-    Ok(tuning)
 }
 
 #[cfg(test)]
@@ -392,27 +377,6 @@ fn with_shared_batch_override<T>(tuning: SharedBatchTuning, run: impl FnOnce() -
     }
     let _restore = Restore(SHARED_BATCH_OVERRIDE.with(|slot| slot.replace(Some(tuning))));
     run()
-}
-
-fn batch_clock<const PROFILE: bool>() -> Option<Instant> {
-    if PROFILE { Some(Instant::now()) } else { None }
-}
-
-fn batch_elapsed<const PROFILE: bool>(start: Option<Instant>) -> f64 {
-    if PROFILE {
-        start.expect("batch profile clock").elapsed().as_secs_f64() * 1000.0
-    } else {
-        0.0
-    }
-}
-
-#[derive(Default, Serialize)]
-struct SharedBlockProfile {
-    // Joint aggregation has one total time, not an invented per-block split.
-    aggregate_ms: Option<f64>,
-    c_project_ms: f64,
-    quotient_ms: f64,
-    packing_ms: f64,
 }
 
 fn start_batch<C: Challenger>(
@@ -441,24 +405,7 @@ pub fn prove_batch_shared_rows<C: Challenger>(
     kernel: Kernel,
     ch: &mut C,
 ) -> Result<(Vec<Proof>, Vec<Claims>), Error> {
-    let tuning = shared_batch_tuning()?;
-    if std::env::var_os("MIKROS_PROFILE").is_some_and(|value| value == "1") {
-        prove_batch_shared_rows_impl::<true, C>(a, b, c, log_n, kernel, tuning, ch)
-    } else {
-        prove_batch_shared_rows_impl::<false, C>(a, b, c, log_n, kernel, tuning, ch)
-    }
-}
-
-fn prove_batch_shared_rows_impl<const PROFILE: bool, C: Challenger>(
-    a: &[&[u8]],
-    b: &[&[u8]],
-    c: &[&[u8]],
-    log_n: usize,
-    kernel: Kernel,
-    tuning: SharedBatchTuning,
-    ch: &mut C,
-) -> Result<(Vec<Proof>, Vec<Claims>), Error> {
-    let started = batch_clock::<PROFILE>();
+    let tuning = shared_batch_tuning();
     let shape = Shape::new(log_n)?;
     if a.is_empty() || a.len() != b.len() || a.len() != c.len() {
         return Err(Error::ProofShape("Hadamard batch"));
@@ -475,15 +422,8 @@ fn prove_batch_shared_rows_impl<const PROFILE: bool, C: Challenger>(
     }
     let group_tiles = tuning.group_tiles && !kernel.is_coefficient();
     let wide_pack = tuning.wide_pack || kernel == Kernel::RegisterPacked;
-    let mut profiles: Vec<_> = (0..a.len())
-        .map(|_| SharedBlockProfile::default())
-        .collect();
-    let mut aggregate_ms = 0.0;
     let mut grouped_evaluations = if group_tiles {
-        let begin = batch_clock::<PROFILE>();
-        let values = univariate::aggregate_groups(a, b, &l, kernel, tuning.tile_rows);
-        aggregate_ms = batch_elapsed::<PROFILE>(begin);
-        Some(values)
+        Some(univariate::aggregate_groups(a, b, &l, kernel, tuning.tile_rows))
     } else {
         None
     };
@@ -491,22 +431,12 @@ fn prove_batch_shared_rows_impl<const PROFILE: bool, C: Challenger>(
     for i in 0..a.len() {
         let evaluations = if let Some(values) = &mut grouped_evaluations {
             std::mem::take(&mut values[i])
+        } else if kernel.is_coefficient() {
+            univariate::coefficient::aggregate_with_kernel(a[i], b[i], &l, kernel)
         } else {
-            let begin = batch_clock::<PROFILE>();
-            let values = if kernel.is_coefficient() {
-                univariate::coefficient::aggregate_with_kernel(a[i], b[i], &l, kernel)
-            } else {
-                univariate::aggregate(a[i], b[i], &l, kernel)
-            };
-            let elapsed = batch_elapsed::<PROFILE>(begin);
-            profiles[i].aggregate_ms = Some(elapsed);
-            aggregate_ms += elapsed;
-            values
+            univariate::aggregate(a[i], b[i], &l, kernel)
         };
-        let begin = batch_clock::<PROFILE>();
         let projected_c = crate::lookup::project_rows_native(c[i], &weights(&columns[i]), &l);
-        profiles[i].c_project_ms = batch_elapsed::<PROFILE>(begin);
-        let begin = batch_clock::<PROFILE>();
         let column_claims = evaluations[..KAPPA]
             .iter()
             .map(|x| field().compose(x))
@@ -516,7 +446,6 @@ fn prove_batch_shared_rows_impl<const PROFILE: bool, C: Challenger>(
         } else {
             domain.quotient(&evaluations)
         };
-        profiles[i].quotient_ms = batch_elapsed::<PROFILE>(begin);
         let proof = Proof {
             projected_c,
             column_claims,
@@ -544,37 +473,14 @@ fn prove_batch_shared_rows_impl<const PROFILE: bool, C: Challenger>(
     };
     let mut messages = Vec::with_capacity(a.len());
     for i in 0..a.len() {
-        let begin = batch_clock::<PROFILE>();
         let s = &mut scratch[i];
         messages.push(Some(pack(a[i], b[i], &rhos[i], &l, &mut s.a, &mut s.b)));
-        profiles[i].packing_ms = batch_elapsed::<PROFILE>(begin);
     }
-    let begin = batch_clock::<PROFILE>();
     let (ips, y) = inner_product::prove_native_batch(&mut scratch, &messages, ch);
-    let shared_ip_ms = batch_elapsed::<PROFILE>(begin);
     let mut claims = Vec::with_capacity(a.len());
     for (i, (ip, rho)) in ips.into_iter().zip(rhos).enumerate() {
         proofs[i].inner_product = ip;
         claims.push(claims_from_points(&proofs[i], &row, &columns[i], rho, &y));
-    }
-    if PROFILE {
-        eprintln!(
-            "{}",
-            serde_json::json!({
-                "record": "mikros_hadamard_shared_batch_profile",
-                "blocks": a.len(), "rows_per_block": l.len(),
-                "kernel": format!("{kernel:?}"), "wide_pack": wide_pack,
-                "group_tiles": group_tiles,
-                "tile_rows": if group_tiles { tuning.tile_rows } else { 2048 },
-                "aggregate_ms": aggregate_ms,
-                "c_project_ms": profiles.iter().map(|p| p.c_project_ms).sum::<f64>(),
-                "quotient_ms": profiles.iter().map(|p| p.quotient_ms).sum::<f64>(),
-                "packing_ms": profiles.iter().map(|p| p.packing_ms).sum::<f64>(),
-                "shared_ip_ms": shared_ip_ms,
-                "total_ms": batch_elapsed::<PROFILE>(started),
-                "per_block": profiles,
-            })
-        );
     }
     Ok((proofs, claims))
 }

@@ -191,8 +191,8 @@ pub struct Prepared {
 impl Prepared {
     /// Canonicalize each binary matrix row by XORing its column postings.
     /// Repeated even-multiplicity entries are zero in GF(2), and never enter
-    /// the committed COO or its timestamp log. A Rayon worker reuses its
-    /// bitset across rows; the original circuit matrix remains unchanged.
+    /// the committed COO or its timestamp log. Work depends on the postings
+    /// in each row, including for very wide matrices.
     pub fn new(matrix: &SparseBinaryMatrix) -> Result<Self, Error> {
         Self::new_impl(matrix, false)
     }
@@ -224,29 +224,27 @@ impl Prepared {
         let canonical: Vec<Vec<u64>> = matrix
             .rows
             .par_iter()
-            .map_init(
-                || vec![0u64; matrix.num_cols.div_ceil(64)],
-                |bits, postings| {
-                    bits.fill(0);
-                    for &col in postings {
-                        if col >= matrix.num_cols {
-                            return Err(Error::Address);
-                        }
-                        bits[col / 64] ^= 1u64 << (col % 64);
+            .map(|postings| {
+                if postings.iter().any(|&col| col >= matrix.num_cols) {
+                    return Err(Error::Address);
+                }
+                let mut columns: Vec<_> = postings.iter().map(|&col| col as u64).collect();
+                if !columns.is_sorted() {
+                    columns.sort_unstable();
+                }
+                let mut unique = 0;
+                for i in 0..columns.len() {
+                    let col = columns[i];
+                    if unique > 0 && columns[unique - 1] == col {
+                        unique -= 1;
+                    } else {
+                        columns[unique] = col;
+                        unique += 1;
                     }
-                    let count = bits.iter().map(|word| word.count_ones() as usize).sum();
-                    let mut columns = Vec::with_capacity(count);
-                    for (block, &word) in bits.iter().enumerate() {
-                        let mut remaining = word;
-                        while remaining != 0 {
-                            let bit = remaining.trailing_zeros() as usize;
-                            columns.push((block * 64 + bit) as u64);
-                            remaining &= remaining - 1;
-                        }
-                    }
-                    Ok(columns)
-                },
-            )
+                }
+                columns.truncate(unique);
+                Ok(columns)
+            })
             .collect::<Result<_, Error>>()?;
         let nonzeros = canonical.iter().try_fold(0usize, |n, row| {
             n.checked_add(row.len()).ok_or(Error::Shape)

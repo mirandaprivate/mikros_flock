@@ -151,6 +151,32 @@ impl Layout {
         Ok(packed)
     }
 
+    /// Pack static integer columns directly from preprocessing storage.
+    pub fn pack_u64(&self, columns: &[&[u64]]) -> Result<Vec<F128>, String> {
+        if columns.len() != self.specs.len() {
+            return Err("packed source column count mismatch".into());
+        }
+        let mut packed = vec![F128::ZERO; self.words];
+        for (values, spec) in columns.iter().zip(&self.specs) {
+            if values.len() != spec.len {
+                return Err("packed source column shape mismatch".into());
+            }
+            let words = &mut packed[spec.word_offset..spec.word_offset + spec.word_len];
+            for (out, entries) in words.iter_mut().zip(values.chunks(128 / spec.width)) {
+                let mut word = 0u128;
+                for (index, &value) in entries.iter().enumerate() {
+                    let value = u128::from(value);
+                    if spec.width < 128 && value >> spec.width != 0 {
+                        return Err("packed source value exceeds entry width".into());
+                    }
+                    word |= value << (index * spec.width);
+                }
+                *out = from_raw(word);
+            }
+        }
+        Ok(packed)
+    }
+
     /// Convert a numeric-entry MLE to the native bit-linear functional.
     /// The conversion uses only the public geometry, query, and claimed value.
     pub fn tensor_claim(&self, claim: &Claim) -> Result<TensorClaim, String> {

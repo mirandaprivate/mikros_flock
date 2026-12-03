@@ -7,11 +7,12 @@
 
 use super::{
     Claim, aggregate, binary_claim, domain, dot, evaluate_extension, full_field_terminals, pack,
-    storage_bytes, tail_table, terminal_claims, valid_width, wide_aggregate, wide_domain,
+    storage_bytes, tail_table, terminal_claims, valid_width, wide_certificate, wide_domain,
 };
 use flock_core::{challenger::Challenger, pcs::functional::row_weights};
 use flock_field::{F128, F256Unreduced};
 use mikros::{InnerProductProof, inner_product};
+use mikros_permutation::packed::hadamard_small_evaluations;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -108,16 +109,17 @@ fn certificate(
     a: &[F128],
     b: &[F128],
     bits: usize,
+    rows: &[[F128; 2]],
     weights: &[F128],
 ) -> Result<(Vec<F128>, Vec<F128>)> {
     if bits <= 16 {
         let d = domain(bits)?;
-        let evaluations = aggregate(a, b, weights, d);
+        let evaluations = hadamard_small_evaluations(a, b, bits, rows)
+            .unwrap_or_else(|| aggregate(a, b, weights, d));
         Ok((evaluations[..d.kappa].to_vec(), d.quotient(&evaluations)))
     } else {
         let d = wide_domain(bits)?;
-        let evaluations = wide_aggregate(a, b, weights, d);
-        Ok((evaluations[..d.kappa].to_vec(), d.quotient(&evaluations)))
+        Ok(wide_certificate(a, b, rows, weights, d))
     }
 }
 
@@ -248,7 +250,8 @@ pub fn prove(
     }
     let mut proofs = Vec::with_capacity(a.len());
     for group in 0..a.len() {
-        let (column_claims, quotients) = certificate(a[group], b[group], bits, &weights)?;
+        let (column_claims, quotients) =
+            certificate(a[group], b[group], bits, &queries[group].rows, &weights)?;
         if dot(&column_claims, &queries[group].columns) != queries[group].value {
             return Err("subfield shared-row Hadamard C projection".into());
         }

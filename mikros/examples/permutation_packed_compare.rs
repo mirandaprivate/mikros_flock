@@ -4,7 +4,11 @@
 //! reduction with PCS: e2e_bit_compare --permutation both.
 use flock_core::challenger::{Challenger, FsChallenger};
 use flock_field::{F128, F256Unreduced};
-use mikros_permutation::{permutation::Options, profile::Engine, wiring as mw};
+use mikros_permutation::{
+    permutation::{Options, Strategy},
+    profile::Engine,
+    wiring as mw,
+};
 use rayon::prelude::*;
 use serde_json::json;
 use std::{
@@ -97,17 +101,22 @@ fn features() -> Vec<&'static str> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut log_n, mut threads, mut reps, mut warmups) = (14usize, 4usize, 2usize, 1usize);
+    let mut legacy_options = Options::default();
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
-        let value = args
-            .next()
-            .ok_or("missing argument value")?
-            .parse::<usize>()?;
+        let value = args.next().ok_or("missing argument value")?;
         match arg.as_str() {
-            "--log-n" => log_n = value,
-            "--threads" => threads = value,
-            "--reps" => reps = value,
-            "--warmups" => warmups = value,
+            "--log-n" => log_n = value.parse()?,
+            "--threads" => threads = value.parse()?,
+            "--reps" => reps = value.parse()?,
+            "--warmups" => warmups = value.parse()?,
+            "--legacy-strategy" => {
+                legacy_options.strategy = match value.as_str() {
+                    "bitwidth-aware" => Strategy::BitwidthAware,
+                    "full-extension" => Strategy::FullExtension,
+                    _ => return Err(format!("unknown legacy strategy {value}").into()),
+                };
+            }
             _ => return Err(format!("unknown argument {arg}").into()),
         }
     }
@@ -149,7 +158,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fixture_ms = ms(start);
     let start = Instant::now();
     let source = mw::prepare_bits(&words, &statement)?;
-    let old = mw::prepare_bit_coefficients(&source, Options::default())?;
+    let old = mw::prepare_bit_coefficients(&source, legacy_options)?;
     drop(source);
     let legacy_prepare_ms = ms(start);
     let start = Instant::now();
@@ -162,6 +171,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "packed_kappa":new.kappa(), "threads":rayon::current_num_threads(),
         "all_core_threads":flock_parallel::all_core_pool().current_num_threads(),
         "target_features":features(), "reps":reps, "warmups":warmups,
+        "legacy_tree_strategy":legacy_options.strategy,
         "fixture":"bit-copy-xor131-random-two-cycles", "fixture_ms":fixture_ms,
         "witness_blake3":blake3::Hash::from_bytes(digest).to_hex().as_str(),
         "legacy_prepare_ms":legacy_prepare_ms,"packed_prepare_ms":packed_prepare_ms,

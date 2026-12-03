@@ -22,8 +22,9 @@ extension-field folding (`switchover`).
 | `mikros/examples/e2e_common/` | Shared circuit, witness, reduction, and PCS integration code. |
 | `mikros/benches/e2e_*.rs`, `binary_hadamard.rs` | Multiple-instance hash and Hadamard `cargo bench` entry points. |
 | `mikros/benches/multi_hash_fri_compare.rs` | Table 4: batches of 256 hashes with Mikros FRI versus native FLOCK. |
-| `mikros/benches/single_instance.rs`, `single_hash_compare.rs` | Single-instance AND/XOR comparison, with the original entry name retained as an alias. |
-| `mikros/benches/e2e_single_constraints.rs` | Single-instance comparison on the connected AND/XOR circuit. |
+| `mikros/benches/pio_bitwidth.rs` | Single-thread inner product, Hadamard product, and permutation across bitwidths. |
+| `mikros/benches/single_instance.rs` | Single-instance AND/XOR comparison and online permutation comparison. |
+| `mikros/benches/e2e_single_constraints.rs` | Historical single-instance comparison with native Ligerito Fast. |
 | `mikros/benches/paper_bench.py` | Process orchestration, measurement checks, and console/log reports. |
 | `mikros/benches/univariate_vs_flock.rs` | Binary Hadamard measurement worker. |
 | `mikros/binius_switchover_hadamard/` | Original Binius Hadamard comparison with a pinned upstream version. |
@@ -42,18 +43,18 @@ Enabling `-C target-cpu=native` does not provide instructions missing from the C
 Run the following commands from the repository root in a Linux Bash shell.
 The hash and Hadamard experiments default to one thread pinned to one CPU and
 native CPU kernels. The recorded server runs used an Intel Xeon Gold 6342 with GFNI,
-AVX-512, and VPCLMULQDQ; the updated Table 4 runs use CPU 0.
+AVX-512, and VPCLMULQDQ.
 Install Rust through rustup, a C/C++ build toolchain, Python 3.10 or newer, and GNU time.
 Native CPU code generation is enabled in `.cargo/config.toml`.
 
 ```bash
 rustup toolchain install nightly-2026-03-21 --profile minimal
-export RUSTFLAGS="-C target-cpu=native"
 ```
 
 ## Experiments
 
 Each experiment uses `cargo bench` to build and run its complete comparison.
+Use the Cargo profile shown with each command.
 For the hash, Hadamard and single-instance entries, defaults are one thread,
 256 instances for the three `e2e_<hash>` entries, one instance with `2^25`
 AND/XOR constraints for `single_instance`, and `N = 2^30` for Hadamard.
@@ -106,14 +107,14 @@ extension-field witness; all 30 sumcheck message rounds remain.
 
 ```bash
 cargo +nightly-2026-03-21 bench --locked -p mikros --bench single_hash_fri_compare -- \
-  --threads 64 --reps 10 --warmups 1 --validate \
+  --threads 1 --reps 10 --warmups 1 --validate \
   --output target/paper-results/single-hash-fri-vs-flock.log
 ```
 
 This runs one SHA-256 compression, one Keccak-f[1600] permutation, and one BLAKE3
 compression per proof. Mikros uses binary PLONK, its packed permutation argument,
 and two packed F128 FRI openings; FLOCK uses native public-matrix R1CS with skip-7
-and Ligerito Fast. The default is 64 prover workers, one verifier worker, and ten
+and Ligerito Fast. The command uses one prover and verifier worker, with ten
 measured proofs after one warmup for each hash/system. Both arms include online
 witness commitment, reductions, grinding, and all PCS openings; fixed public
 preprocessing and outer proof serialization are excluded. Logs report the
@@ -194,6 +195,7 @@ above; the single-circuit entry's options are described in Section 5.
 | `--cpu N` | First allowed CPU | Select a CPU for a one-thread run. |
 | `--instances N` | `e2e_<hash>`: `256` | Hash E2E instance count (`1` or `256`). |
 | `--pcs native\|fri` | `native` | Mikros hash PCS; use `fri` for the updated Table 4. FLOCK retains native Ligerito Fast. |
+| `--matrix public\|lookup` | `public` | Matrix authentication for the 256-instance hash comparison with `--pcs fri`. |
 | `--wiring MODE` | `packed` | Mikros single-instance copy argument: `packed` or `public`. |
 | `--log-n N` | `30` | Hadamard size `2^N`, with `14 <= N <= 30`. |
 | `--reps N` | `10` | Mikros/FLOCK measured proofs per process; Binius always runs once. |
@@ -211,20 +213,38 @@ cargo +nightly-2026-03-21 bench --locked -p mikros --bench binary_hadamard -- \
   --log-n 14 --reps 1 --rss-runs 1 --output target/paper-results/hadamard-smoke.log
 ```
 
-### 5. Single instance with 2^25 binary constraints
+Use `--matrix lookup` to compare Mikros with committed sparse matrix evaluation
+against the native FLOCK baseline. Mikros uses `C = I`, preprocesses the
+nonzero positions, values and memory timestamps of `A` and `B`, and
+authenticates each matrix evaluation with a sparse lookup proof. The additive
+F128 FRI backend opens the witness and the static and online read columns
+for each matrix. Static preprocessing and cache refresh are reported separately.
 
 ```bash
-cargo +nightly-2026-03-21 bench --locked -p mikros --bench single_instance
+RUSTFLAGS="-C target-cpu=native" \
+cargo +nightly-2026-03-21 bench --locked -p mikros --bench e2e_sha256 -- \
+  --pcs fri --matrix lookup --reps 1 --warmups 0 --validate
 ```
 
-The existing `single_hash_compare` and `e2e_single_constraints` bench names are
-aliases for this experiment. The default is one connected AND/XOR circuit,
-one CPU, and **one measured proof per system, without a warmup**.
-Mikros uses binary PLONK with its packed permutation argument and F128 additive FRI. FLOCK uses
-native R1CS with **skip 7**, public CSC matrices, and a direct PCS claim for the
-public output. Internal wire consistency is expressed by those public matrices.
-FLOCK retains its native Ligerito Fast PCS. Both prove the same logical circuit
-and public output, with different witness layouts, arithmetizations and PCS.
+Use `e2e_blake3` or `e2e_keccak` for the other two circuits. Lookup reports
+are written under `target/paper-results/` with a `_lookup` suffix. Keccak's
+256-instance lookup benchmark expands its compact matrix representation to
+about 675 million total nonzeros in `A` and `B`. This configuration requires
+substantially more RAM than the public-matrix comparison.
+
+### 5. Single instance with 2^25 AND/XOR gates
+
+```bash
+cargo +nightly-2026-03-21 bench --profile release --locked -p mikros --bench single_instance -- --cpu 24
+```
+
+This entry generates Table 5 and the online permutation comparison in the
+same run. It measures one cold proof per worker on the selected CPU. The three
+workers use the same AND/XOR circuit and public output. Mikros uses PLONK with
+F128 additive FRI. FLOCK uses native R1CS with skip 7, public CSC matrices, and
+native Ligerito Fast PCS. The packed and direct F128 workers use the same
+32-bit copy labels and analytic public-label evaluation. Permutation grinding
+is disabled for these two workers.
 Here `N = 2^25` counts genuine AND/XOR gates. FLOCK's R1CS has `4N` rows:
 the `N` gate equations, `N + 1` input/constant identity rows, and padding.
 Mikros has `N` gate equations and a `4N`-position copy domain. The report lists
@@ -236,28 +256,28 @@ When updating a server checkout, sync both `mikros/` and
 requires at least eight outer instances and will reject this experiment,
 regardless of the gate count.
 
-The report is printed to stdout and saved to
-`target/paper-results/single-fri-vs-flock-2-25.log`, with raw JSON and
-per-process diagnostics alongside it. The historical native-PCS result remains
-in `single_2_25.log`. The new report gives
-prover time, verifier time, proof size, RAM, and individual prover phases.
+The entry prints both tables and writes them to
+`target/paper-results/single-fri-vs-flock-2-25.md`. The `.log` and `.json`
+files with the same stem contain phase metrics and raw measurements.
+The historical native-PCS result is in `single_2_25.log`.
 Its Mikros **Permutation argument** row includes online copy preparation,
 permutation proving, and the entire public PCS opening and verification.
 That public opening authenticates both sigma and selector data and is counted
 once in this row. **Shared PCS/other** includes the combined packed-opening
 reduction, witness commitment/opening, and remaining online work. Per-sample
 component times and proof sizes sum to the E2E totals.
+The permutation comparison counts online copy preparation and the PIOP,
+including terminal evaluation. It excludes the PCS and the joint opening reduction.
 
 Fixed circuit/public commitment preparation is offline; witness-dependent
 copy preparation is online. The verifier checks the complete proof and PCS.
 RAM is the GNU time whole-process peak, including setup and verification.
 Progress reports show each run and its measurements. Previous results are
 archived before replacement. Use `--cpu`, `--log-n`, `--reps`, `--warmups`,
-and `--output` to change this experiment's settings. `--system mikros` or
-`--system flock` runs one arm; the default runs both. For a small check:
+and `--output` to change the measurement settings. For a small check run:
 
 ```bash
-cargo +nightly-2026-03-21 bench --locked -p mikros --bench single_instance -- \
+cargo +nightly-2026-03-21 bench --profile release --locked -p mikros --bench single_instance -- \
   --log-n 14 --reps 1 --warmups 0 \
   --output target/paper-results/single-smoke.log
 ```
@@ -266,11 +286,12 @@ Single-instance hash experiments remain available through each individual
 `e2e_<hash>` entry with `--instances 1 --output target/paper-results/<hash>-single.log`.
 Those retain their hash-specific native FLOCK circuit pipeline.
 
-For Table 5, use 256 independent private inputs and `2^30 - 257` actual gates:
+For the near-full circuit comparison, use 256 independent private inputs and
+`2^30 - 257` actual gates:
 
 ```bash
-cargo +nightly-2026-03-21 bench --locked -p mikros --bench single_instance -- \
-  --circuit near-full --log-n 30 --threads 1 --cpu 0 --reps 1 --warmups 0 \
+cargo +nightly-2026-03-21 bench --profile release --locked -p mikros --bench circuit_sat -- \
+  --circuit near-full --log-n 30 --threads 1 --cpu 8 --reps 1 --warmups 0 \
   --seed 97 --output target/paper-results/single_near_full_2_30.log
 ```
 
@@ -282,6 +303,23 @@ PLONK domain with 257 padding rows and a `2^32`-position copy domain. Both
 prove the same circuit and public output. The default `--circuit paired`
 retains the earlier input layout. For a small check of the new layout, replace
 `--log-n 30` with `--log-n 14` and choose a separate output path.
+
+### Single-thread PIOP performance at 2^20
+
+```bash
+cargo +nightly-2026-03-21 bench --locked -p mikros --bench pio_bitwidth -- --cpu 8
+```
+
+The entry runs inner product, Hadamard product, and untagged permutation at
+bitwidths 1, 2, 4, 8, 16, 32, 64, and 128. Each entry reports prover time,
+proof bytes, verifier time, and peak RSS in that order. The time medians pool
+two fresh processes with five measured proofs and two warmups each. Peak RSS
+is the median of three separate cold processes measured immediately after
+proving. Every proof is replayed and its terminal source claims are checked.
+The driver verifies the bundled paper source snapshot and builds three standalone
+workers with the pinned toolchain and benchmark profile. All three use the system
+allocator defaults. The table, raw records, and worker hashes are under
+`target/paper-results/pio-bitwidth/`. Use `single_instance` for Table 5.
 
 ### 6. Bitwidth-aware indexed lookup
 
@@ -398,12 +436,15 @@ claims to two native PCS terminal claims for every field.
 
 The binary gate kernel is used at `b=1`; wider fields use the field reduction
 path, with no gate compression (`kappa=1`) at `b=128`.
-Copy tags use `D = next_power_of_two(log_n + 2 + b)`: tags below 128 bits use
-packed permutation with `copy_kappa=128/D`. For 64-bit tags, evaluated layers
-are released early and recomputed later, with recomputation counted online.
-Tags of 128 or 256 bits use ordinary ProductGKR with `copy_kappa=1`, over
-`GF(2^128)` or `GF(2^256)` respectively. The report identifies these paths as
-`packed`, `unpacked_f128` and `unpacked_f256`.
+The direct copy-tag capacity is `D = next_power_of_two(log_n + 2 + b)`.
+Tags with `D < 128` use packed permutation with `copy_kappa=128/D`.
+For 64-bit tags, evaluated layers are released early and recomputed later,
+with recomputation counted online. When `D = 128`, ordinary ProductGKR
+uses the direct F128 tags. When `D = 256`, a fresh F128 challenge
+`beta` sampled after the commitments combines each value and its
+position as `value + beta * position`. ProductGKR uses F128 on these
+combined tags. Both ProductGKR paths use `copy_kappa=1`. The report
+identifies the paths as `packed`, `unpacked_f128`, and `randomized_f128`.
 
 PIOP grinding is reported separately, including the initial permutation
 fingerprint grinding. `Online minus PIOP grinding` subtracts these measured
@@ -565,16 +606,12 @@ python3 mikros/benches/plot_bitwidth_instances.py \
 
 ## Recorded results
 
-The logs below retain the paper results from one-thread runs pinned to
-one CPU. The single-instance log uses the previous native PCS in both arms;
-new FRI comparisons are written under `target/paper-results/`.
-Earlier server hash results used 256 instances and three measurement
-batches (18 measured proofs per system); new hash runs use 10 samples per system.
-The earlier three-system Hadamard comparison used six measured proofs per system
-and three separate cold-process RAM measurements; new runs use the 10/10/1
-sampling described above. Each report retains its own configuration. Earlier
-logs may use the historical JSON format; rerunning a command publishes the
-readable report and local JSON sidecar described above.
+The logs below retain the paper results from one-thread server runs, with each
+worker pinned to one CPU. The hash logs record 256 instances and 10 measured
+proofs per system. The Hadamard log records its sampling plan and the separate
+peak memory measurements. The historical single-instance log uses Ligerito
+Fast in both systems. Single-instance FRI reports are written to
+`target/paper-results/`.
 
 | Experiment | Cargo bench target | Default log / recorded results | Threads |
 |---|---|---|---|

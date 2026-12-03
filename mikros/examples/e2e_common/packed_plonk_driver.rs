@@ -1,4 +1,4 @@
-//! Shared binary-field PLONK driver with a backend-specific packed MLE PCS adapter.
+//! Shared single-circuit driver with a backend-specific packed MLE PCS adapter.
 #![allow(dead_code)]
 #[path = "../e2e_plonk_bitwidth/copy.rs"]
 mod copy;
@@ -10,6 +10,8 @@ mod gates;
 mod grinding;
 #[path = "../e2e_plonk_bitwidth/hadamard.rs"]
 mod hadamard;
+#[path = "../e2e_plonk_bitwidth/normalized_gates.rs"]
+mod normalized_gates;
 #[path = "../e2e_plonk/fixture.rs"]
 mod old_fixture;
 #[path = "../e2e_plonk/queries.rs"]
@@ -18,11 +20,12 @@ mod queries;
 use super::pcs as backend;
 use backend::{Commitment, VerifierKey};
 use bincode::Options;
+pub use fixture::CopyMode;
 use fixture::{Circuit, Claims};
 use flock_core::challenger::{Challenger, FsChallenger};
 use flock_field::F128;
 use grinding::GrindingChallenger;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     io::{self, Write},
@@ -32,20 +35,24 @@ use std::{
 type Result<T> = std::result::Result<T, String>;
 
 fn decode_proof(bytes: &[u8]) -> Result<Proof> {
+    decode_proof_with_gate(bytes)
+}
+
+fn decode_proof_with_gate<G: DeserializeOwned>(bytes: &[u8]) -> Result<Proof<G>> {
     if bytes.len() > 512 * 1024 * 1024 {
-        return Err("PLONK proof exceeds the 512 MiB decoding limit".into());
+        return Err("single-circuit proof exceeds the 512 MiB decoding limit".into());
     }
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
         .with_limit(bytes.len() as u64)
         .reject_trailing_bytes()
         .deserialize(bytes)
-        .map_err(|e| format!("PLONK proof decoding: {e}"))
+        .map_err(|e| format!("single-circuit proof decoding: {e}"))
 }
 #[derive(Serialize, Deserialize)]
-struct Proof {
+struct Proof<G = gates::Proof> {
     witness: Commitment,
-    gate: gates::Proof,
+    gate: G,
     copy: copy::Proof,
     gate_nonces: Vec<u64>,
     copy_nonces: Vec<u64>,
@@ -113,6 +120,57 @@ fn merge(mut a: Claims, b: Claims) -> Claims {
     a.public.extend(b.public);
     a
 }
+
+fn append_normalized_pins(c: &Circuit, log_z: usize, claims: &mut Claims) {
+    let layout = c.normalized_layout();
+    for (index, value) in [
+        (layout.constant_row(), F128::ONE),
+        (layout.output_row(), F128::new(c.io as u64, 0)),
+    ] {
+        let mut columns = vec![F128::ZERO; 128];
+        columns[index % 128] = F128::ONE;
+        let word = index / 128;
+        let rows = (0..log_z)
+            .map(|bit| {
+                if (word >> bit) & 1 == 0 {
+                    [F128::ONE, F128::ZERO]
+                } else {
+                    [F128::ZERO, F128::ONE]
+                }
+            })
+            .collect();
+        claims
+            .witness
+            .push(flock_core::pcs::functional::TensorClaim {
+                columns,
+                rows,
+                value,
+            });
+    }
+}
+
+fn prove_normalized_gates(
+    c: &Circuit,
+    z: &[F128],
+    _public: &[F128],
+    ch: &mut GrindingChallenger,
+) -> Result<(normalized_gates::Proof, Claims)> {
+    let (proof, mut claims) = normalized_gates::prove(c, z, ch)?;
+    append_normalized_pins(c, z.len().ilog2() as usize, &mut claims);
+    Ok((proof, claims))
+}
+
+fn verify_normalized_gates(
+    c: &Circuit,
+    log_z: usize,
+    _log_public: usize,
+    proof: &normalized_gates::Proof,
+    ch: &mut GrindingChallenger,
+) -> Result<Claims> {
+    let mut claims = normalized_gates::verify(c, log_z, proof, ch)?;
+    append_normalized_pins(c, log_z, &mut claims);
+    Ok(claims)
+}
 fn bind(
     c: &Circuit,
     w: &Commitment,
@@ -130,12 +188,13 @@ fn bind(
 }
 
 fn copy_challenger(c: &Circuit, challenger: GrindingChallenger) -> GrindingChallenger {
-    if c.tag_bits() <= 64 {
+    if c.copy_mode.is_paper() {
+        challenger.without_grinding()
+    } else if c.tag_bits() <= 64 {
         challenger.packed_permutation(c.h(), c.copy_kappa())
     } else {
         // Ordinary Product-GKR has no packed-column challenges. Keep the
         // existing degree-dependent fingerprint and cubic-tail work policy.
-        // F256 fingerprints use one double-width challenge-vector event.
         challenger.permutation(c.h())
     }
 }
@@ -194,6 +253,13 @@ impl Setup {
 }
 
 fn prove(s: &mut Setup) -> Result<(Proof, FsChallenger, Times, GrindingTimes)> {
+    prove_with_gate(s, gates::prove)
+}
+
+fn prove_with_gate<G>(
+    s: &mut Setup,
+    prove_gate: impl FnOnce(&Circuit, &[F128], &[F128], &mut GrindingChallenger) -> Result<(G, Claims)>,
+) -> Result<(Proof<G>, FsChallenger, Times, GrindingTimes)> {
     let start = Instant::now();
     let c = &s.circuit;
     let mut times = Times::default();
@@ -212,11 +278,11 @@ fn prove(s: &mut Setup) -> Result<(Proof, FsChallenger, Times, GrindingTimes)> {
         s.public_source.verifier_key(),
     );
     let gc = parent.fork(b"gates");
-    let cc = parent.fork(b"copy");
+    let mut cc = parent.fork(b"copy");
     event("online_gate_piop");
     let t = Instant::now();
     let mut g = GrindingChallenger::prover(gc);
-    let (gate, gclaims) = gates::prove(c, &z, &s.public, &mut g)?;
+    let (gate, gclaims) = prove_gate(c, z, &s.public, &mut g)?;
     grinding.gate_ms = g.grinding_ms();
     let (gc, gate_nonces) = g.finish()?;
     times.gates_ms = ms(t);
@@ -225,7 +291,8 @@ fn prove(s: &mut Setup) -> Result<(Proof, FsChallenger, Times, GrindingTimes)> {
     times.release_ms += ms(t);
     event("online_copy_prepare");
     let t = Instant::now();
-    let prepared = copy::prepare(c, &z)?;
+    let position_mix = copy::mixing_challenge(c, &mut cc);
+    let prepared = copy::prepare(c, z, position_mix)?;
     times.copy_prepare_ms = ms(t);
     event("online_copy_piop");
     let t = Instant::now();
@@ -300,6 +367,17 @@ fn verify(
     public_key: &VerifierKey,
     p: &Proof,
 ) -> Result<(FsChallenger, VerifyTimes)> {
+    verify_with_gate(c, public_cm, witness_key, public_key, p, gates::verify)
+}
+
+fn verify_with_gate<G>(
+    c: &Circuit,
+    public_cm: &Commitment,
+    witness_key: &VerifierKey,
+    public_key: &VerifierKey,
+    p: &Proof<G>,
+    verify_gate: impl FnOnce(&Circuit, usize, usize, &G, &mut GrindingChallenger) -> Result<Claims>,
+) -> Result<(FsChallenger, VerifyTimes)> {
     // No witness or mutable prover state is passed to this verifier.
     c.validate()?;
     let log_z = (4 * c.wire_words()).max(1 << 15).ilog2() as usize;
@@ -309,16 +387,17 @@ fn verify(
     }
     let mut parent = bind(c, &p.witness, public_cm, witness_key, public_key);
     let gc = parent.fork(b"gates");
-    let cc = parent.fork(b"copy");
+    let mut cc = parent.fork(b"copy");
     let mut times = VerifyTimes::default();
     let t = Instant::now();
     let mut g = GrindingChallenger::verifier(gc, &p.gate_nonces);
-    let gclaims = gates::verify(c, log_z, log_public, &p.gate, &mut g)?;
+    let gclaims = verify_gate(c, log_z, log_public, &p.gate, &mut g)?;
     let (gc, _) = g.finish()?;
     times.gate_ms = ms(t);
     let t = Instant::now();
+    let position_mix = copy::mixing_challenge(c, &mut cc);
     let mut cc = copy_challenger(c, GrindingChallenger::verifier(cc, &p.copy_nonces));
-    let cclaims = copy::verify(c, log_z, log_public, &p.copy, &mut cc)?;
+    let cclaims = copy::verify(c, log_z, log_public, &p.copy, position_mix, &mut cc)?;
     let (cc, _) = cc.finish()?;
     times.copy_ms = ms(t);
     let claims = merge(gclaims, cclaims);
@@ -381,8 +460,8 @@ fn comparison_fixture(c: &Circuit) -> Result<old_fixture::Circuit> {
     Ok(old)
 }
 
-fn constraint_breakdown(
-    proof: &Proof,
+fn constraint_breakdown<G: Serialize>(
+    proof: &Proof<G>,
     proof_bytes: usize,
     times: &Times,
     verifier: &VerifyTimes,
@@ -411,6 +490,10 @@ fn constraint_breakdown(
 }
 
 pub fn run_with_args(args: Vec<String>) -> Result<()> {
+    run_with_copy_mode(args, CopyMode::Default)
+}
+
+pub fn run_with_copy_mode(args: Vec<String>, copy_mode: CopyMode) -> Result<()> {
     let mut log = backend::DEFAULT_LOG_GATES;
     let mut bits = 1;
     let mut threads = 64;
@@ -418,6 +501,7 @@ pub fn run_with_args(args: Vec<String>) -> Result<()> {
     let mut warmups = 0usize;
     let mut seed = 97u64;
     let mut near_full = false;
+    let mut normalized = false;
     let mut args = args.iter();
     while let Some(a) = args.next() {
         let v = args
@@ -432,6 +516,13 @@ pub fn run_with_args(args: Vec<String>) -> Result<()> {
                 }
             }
             "--bits" => bits = v.parse().map_err(|_| "invalid witness bitwidth")?,
+            "--mikros-protocol" => {
+                normalized = match v.as_str() {
+                    "plonk" => false,
+                    "normalized-r1cs" => true,
+                    _ => return Err(format!("unknown Mikros protocol {v}")),
+                };
+            }
             "--log-gates" => log = v.parse().map_err(|_| "invalid log gates")?,
             "--threads" => threads = v.parse().map_err(|_| "invalid threads")?,
             "--repetitions" => reps = v.parse().map_err(|_| "invalid repetitions")?,
@@ -446,6 +537,9 @@ pub fn run_with_args(args: Vec<String>) -> Result<()> {
     if std::env::var_os("FLOCK_NO_GRIND").is_some() {
         return Err("FLOCK_NO_GRIND is unsupported".into());
     }
+    if normalized && (!near_full || bits != 1) {
+        return Err("normalized R1CS requires --circuit near-full and --bits 1".into());
+    }
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .stack_size(8 << 20)
@@ -454,19 +548,27 @@ pub fn run_with_args(args: Vec<String>) -> Result<()> {
     if !flock_parallel::init_all_core_pool(threads) {
         return Err("all-core pool already initialized".into());
     }
-    let c = if near_full {
+    let c = if normalized {
+        Circuit::new_near_full_normalized(log, bits, seed)?
+    } else if near_full {
         Circuit::new_near_full(log, bits, seed)?
     } else {
         Circuit::new(log, bits, seed)?
     };
-    let mut setup = Setup::new(c)?;
-    let c = setup.circuit.clone();
+    let setup = Setup::new(c.with_copy_mode(copy_mode)?)?;
+    let c = &setup.circuit;
     let comparison = if bits == 1 {
         Some(comparison_fixture(&c)?)
     } else {
         None
     };
-    let mut metadata = json!({"type":"metadata","system":"mikros","mode":"single","arithmetization":"PLONK",
+    let arithmetization = if normalized {
+        "normalized R1CS"
+    } else {
+        "PLONK"
+    };
+    let mut metadata = json!({"type":"metadata","system":"mikros","mode":"single","arithmetization":arithmetization,
+        "mikros_protocol":if normalized { "normalized-r1cs" } else { "plonk" },
         "value_bits":bits,"base_field_bits":bits,"field_semantics":"GF(2^b); ADD is field addition, MUL is field multiplication",
         "kappa":c.kappa(),"tag_bits":c.tag_bits(),"copy_kappa":c.copy_kappa(),"log_gates":log,
         "copy_field_bits":c.copy_field_bits(),"copy_mode":c.copy_mode(),
@@ -479,7 +581,8 @@ pub fn run_with_args(args: Vec<String>) -> Result<()> {
         "public_pcs_parameters":setup.public_source.verifier_key().parameter_profile(),
         "fixture_digest":blake3::Hash::from(c.digest()).to_hex().to_string(),
         "public_io":[c.io as u64,(c.io >> 64) as u64],"genuine_gate_count":c.genuine_gate_count(),
-        "circuit_layout":c.circuit_name(),"private_input_values":c.independent_input_count(),
+        "circuit_layout":if normalized { "near-full" } else { c.circuit_name() },
+        "private_input_values":c.independent_input_count(),
         "private_input_bits":c.independent_input_count()*bits,
         "plonk_domain_size":c.n(),"copy_domain_size":c.copy_len(),
         "matrix_authentication":"preprocessed public PCS","permutation_proof":true,
@@ -493,12 +596,56 @@ pub fn run_with_args(args: Vec<String>) -> Result<()> {
         metadata["comparison_fixture_digest"] =
             json!(blake3::Hash::from(comparison.digest()).to_hex().to_string());
     }
+    if copy_mode == CopyMode::PaperDirectF128 {
+        metadata["copy_kappa"] = json!(1);
+        metadata["copy_storage"] = json!("dense_f128");
+    }
+    metadata["copy_grinding_enabled"] = json!(!copy_mode.is_paper());
+    if copy_mode.is_paper() {
+        metadata["piop_grinding"] = json!("8-bit gate/opening; permutation bypasses grinding");
+    }
+    if normalized {
+        metadata["r1cs_rows"] = json!(c.n());
+        metadata["witness_layout"] =
+            json!("assignment; shared left and right reads; virtual zero copy segment");
+        metadata["component_scope"] = json!(
+            "Permutation argument includes online copy preparation, permutation proof and public label PCS opening; combined packed-opening reduction and witness PCS counted in Shared PCS/other"
+        );
+    }
     emit(metadata)?;
+    if normalized {
+        run_samples(
+            setup,
+            reps,
+            warmups,
+            prove_normalized_gates,
+            verify_normalized_gates,
+        )
+    } else {
+        run_samples(setup, reps, warmups, gates::prove, gates::verify)
+    }
+}
+
+fn run_samples<G: Serialize + DeserializeOwned>(
+    mut setup: Setup,
+    reps: usize,
+    warmups: usize,
+    prove_gate: impl Fn(&Circuit, &[F128], &[F128], &mut GrindingChallenger) -> Result<(G, Claims)>,
+    verify_gate: impl Fn(&Circuit, usize, usize, &G, &mut GrindingChallenger) -> Result<Claims>,
+) -> Result<()> {
+    let c = setup.circuit.clone();
+    let log = c.log_gates;
+    let bits = c.value_bits;
+    let arithmetization = if c.normalized {
+        "normalized R1CS"
+    } else {
+        "PLONK"
+    };
     for run in 0..warmups + reps {
         let warmup = run < warmups;
         let repetition = if warmup { run } else { run - warmups };
         eprintln!(
-            "[PLONK {}] b={bits} {} {}/{} start ({} genuine gates; 2^{log} padded rows)",
+            "[{arithmetization} {}] b={bits} {} {}/{} start ({} genuine gates; 2^{log} padded rows)",
             backend::DISPLAY_NAME,
             if warmup { "warmup" } else { "sample" },
             repetition + 1,
@@ -506,7 +653,12 @@ pub fn run_with_args(args: Vec<String>) -> Result<()> {
             c.genuine_gate_count()
         );
         setup.prepare_public_cache()?;
-        let (proof, mut pc, mut times, grinding) = prove(&mut setup)?;
+        let (proof, mut pc, mut times, grinding) = prove_with_gate(&mut setup, &prove_gate)?;
+        if c.copy_mode.is_paper() && (!proof.copy_nonces.is_empty() || grinding.copy_ms != 0.0) {
+            return Err(
+                "unexpected grinding in the single-instance permutation measurement".into(),
+            );
+        }
         let t = Instant::now();
         let encoded = bincode::serialize(&proof).map_err(|e| e.to_string())?;
         times.serialization_ms = ms(t);
@@ -514,13 +666,14 @@ pub fn run_with_args(args: Vec<String>) -> Result<()> {
         let rss = peak_rss_kib();
         event("verify_full_proof");
         let t = Instant::now();
-        let decoded = decode_proof(&encoded)?;
-        let (mut vc, verify_times) = verify(
+        let decoded = decode_proof_with_gate(&encoded)?;
+        let (mut vc, verify_times) = verify_with_gate(
             &c,
             &setup.public_cm,
             setup.witness_source.verifier_key(),
             setup.public_source.verifier_key(),
             &decoded,
+            &verify_gate,
         )?;
         let verify_ms = ms(t);
         if pc.sample_f128_vec(4) != vc.sample_f128_vec(4) {
@@ -529,7 +682,7 @@ pub fn run_with_args(args: Vec<String>) -> Result<()> {
         let breakdown =
             constraint_breakdown(&proof, encoded.len(), &times, &verify_times, verify_ms)?;
         eprintln!(
-            "[PLONK {}] b={bits} {} {}/{} finished: prover={:.3} ms verifier={verify_ms:.3} ms proof={} bytes",
+            "[{arithmetization} {}] b={bits} {} {}/{} finished: prover={:.3} ms verifier={verify_ms:.3} ms proof={} bytes",
             backend::DISPLAY_NAME,
             if warmup { "warmup" } else { "sample" },
             repetition + 1,
@@ -538,13 +691,15 @@ pub fn run_with_args(args: Vec<String>) -> Result<()> {
             encoded.len()
         );
         let mut sample = json!({"type":"sample","value_bits":bits,"repetition":repetition,"warmup":warmup,
-            "circuit_layout":c.circuit_name(),"genuine_gate_count":c.genuine_gate_count(),
+            "circuit_layout":if c.normalized { "near-full" } else { c.circuit_name() },
+            "genuine_gate_count":c.genuine_gate_count(),
             "gates_per_instance":c.genuine_gate_count(),"total_gates":c.genuine_gate_count(),
             "private_input_values":c.independent_input_count(),"private_input_bits":c.independent_input_count()*bits,
             "plonk_domain_size":c.n(),"copy_domain_size":c.copy_len(),
             "verified":true,"transcript_match":true,"proof_bytes":encoded.len(),"verify_ms":verify_ms,
             "peak_rss_kib":rss,"offline_ms":setup.offline_ms,"times":times,"verifier_times":verify_times,
-            "piop_grinding_ms":grinding,"proof_blake3":blake3::hash(&encoded).to_hex().to_string(),
+            "piop_grinding_ms":grinding,"copy_nonce_count":proof.copy_nonces.len(),
+            "proof_blake3":blake3::hash(&encoded).to_hex().to_string(),
             "pcs_complete":true,"constraint_breakdown":breakdown,
             "witness_pcs_proof_bytes":proof.witness_pcs.len(),"public_pcs_proof_bytes":proof.public_pcs.len()});
         if let Some(certified) = backend::DISTANCE_CERTIFIED {
@@ -592,6 +747,43 @@ mod tests {
             p,
         )
     }
+
+    #[test]
+    fn near_full_normalized_r1cs_complete_proof() {
+        let circuit = Circuit::new_near_full_normalized(14, 1, 97).unwrap();
+        assert_eq!(circuit.r1cs_rows(), 1 << 14);
+        let descriptor = comparison_fixture(&circuit).unwrap();
+        assert_eq!(
+            descriptor.genuine_gate_count(),
+            circuit.genuine_gate_count()
+        );
+        assert_eq!(descriptor.io, F128::new(circuit.io as u64, 0));
+
+        let mut setup = Setup::new(circuit.clone()).unwrap();
+        let (proof, mut prover, _, _) =
+            prove_with_gate(&mut setup, prove_normalized_gates).unwrap();
+        let encoded = bincode::serialize(&proof).unwrap();
+        let mut decoded = decode_proof_with_gate::<normalized_gates::Proof>(&encoded).unwrap();
+        let verify_proof = |c: &Circuit, proof: &Proof<normalized_gates::Proof>| {
+            verify_with_gate(
+                c,
+                &setup.public_cm,
+                setup.witness_source.verifier_key(),
+                setup.public_source.verifier_key(),
+                proof,
+                verify_normalized_gates,
+            )
+        };
+        let (mut verifier, _) = verify_proof(&circuit, &decoded).unwrap();
+        assert_eq!(prover.sample_f128_vec(4), verifier.sample_f128_vec(4));
+
+        let mut wrong_output = circuit.clone();
+        wrong_output.io ^= 1;
+        assert!(verify_proof(&wrong_output, &decoded).is_err());
+        decoded.gate.and_value += F128::ONE;
+        assert!(verify_proof(&circuit, &decoded).is_err());
+    }
+
     #[test]
     fn near_full_binary_plonk_complete_proof_and_boundary_tampering() {
         let mut s = Setup::new(Circuit::new_near_full(14, 1, 97).unwrap()).unwrap();
@@ -760,9 +952,10 @@ mod tests {
             match &proof.copy {
                 copy::Proof::Packed(_) => assert!(c.tag_bits() <= 64),
                 copy::Proof::Native128(_) => assert_eq!(c.tag_bits(), 128),
-                copy::Proof::Wide256(_) => {
+                copy::Proof::Randomized128(_) => {
                     assert_eq!(bits, 128);
                     assert_eq!(c.tag_bits(), 256);
+                    assert_eq!(c.copy_field_bits(), 128);
                 }
             }
             let encoded = bincode::serialize(&proof).unwrap();
@@ -784,12 +977,8 @@ mod tests {
             let mut bad = fresh();
             match &mut bad.copy {
                 copy::Proof::Packed(p) => p.wire_values[0][0] += F128::new(0, 1 << 63),
-                copy::Proof::Native128(p) => p.wire_values[0][0] += F128::new(0, 1 << 63),
-                copy::Proof::Wide256(p) => {
-                    // The high F256 coordinate contains the witness value.
-                    // This checks that its top bit reaches the F128 PCS claims.
-                    p.wire_values[0][0] +=
-                        flock_field::F256::new(F128::ZERO, F128::new(0, 1 << 63));
+                copy::Proof::Native128(p) | copy::Proof::Randomized128(p) => {
+                    p.wire_values[0][0] += F128::new(0, 1 << 63)
                 }
             }
             assert!(check(&s, &c, &bad).is_err(), "b={bits}: copy");

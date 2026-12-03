@@ -10,7 +10,7 @@ mod worker;
 fn main() {
     paper_entry::run_driver(
         "fri_flock_compare_bench.py",
-        "single-constraints",
-        worker::run_with_args,
+        "paper-single-instance",
+        worker::run_paper_with_args,
     );
 }

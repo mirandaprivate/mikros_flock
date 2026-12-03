@@ -1,75 +1,109 @@
 //! K32/kappa=4 aggregation with bounded coefficient tiles.
 //!
-//! Fixed off-domain interpolation is a byte-linear map. A tile reads each pair
-//! of four-column child rows once, creates the three sample products, and may
-//! create the parent columns in that same pass. Existing parent storage can be
-//! reused instead. The highest nonmonic sample coefficient is reconstructed
-//! after aggregation from the parent coefficients, so it is never materialized.
+//! A tile reads each pair of four-column child rows once and aggregates the
+//! high Lagrange product coefficients. The supplementary-point implementation
+//! remains available for comparison. Both can reuse prepared parent columns.
 
-use super::{Domain, Polys, aggregate_kernel};
-use crate::field::FastField;
+use super::{Domain, Polys, aggregate_kernel, aggregate_tower};
+use crate::field::{FastField, carryless};
 use flock_core::zerocheck::univariate_skip::SplitEqGhash;
 use flock_field::F128;
 use rayon::prelude::*;
 
-/// L_j(t) is fixed public field data. Since sum_j L_j(t)=1, interpolation is
-/// x_0 + sum_{j=1}^3 L_j(t)*(x_j+x_0), requiring three byte maps, not four.
-struct Interpolation {
-    // [column 1..=3][byte 0..4][byte value][three off-domain points].
-    tables: Vec<[[u32; 3]; 256]>,
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+mod avx512;
+
+type ByteTables<const SAMPLES: usize> = [[[u32; SAMPLES]; 256]; 4];
+
+fn byte_tables<const SAMPLES: usize>(
+    field: &FastField,
+    mut images: [u128; SAMPLES],
+) -> Box<ByteTables<SAMPLES>> {
+    let mut tables = Box::new([[[0; SAMPLES]; 256]; 4]);
+    for table in tables.iter_mut() {
+        let basis: [[u32; SAMPLES]; 8] = std::array::from_fn(|_| {
+            let image = images.map(|value| value as u32);
+            images = images.map(|value| field.multiply_by_x(value));
+            image
+        });
+        for value in 1usize..256 {
+            let image = basis[value.trailing_zeros() as usize];
+            let previous = table[value & (value - 1)];
+            table[value] = std::array::from_fn(|sample| previous[sample] ^ image[sample]);
+        }
+    }
+    tables
+}
+
+/// For a cubic P and translation delta, P(X+delta)+P(X) is a constant
+/// plus a quadratic determined by P's leading coefficient. On the four-point
+/// additive domain, that coefficient is proportional to the XOR of P's
+/// values. Only this XOR needs a different multiplier at each shifted node.
+pub(super) struct Interpolation {
+    first_difference: Box<ByteTables<1>>,
+    second_difference: Box<ByteTables<1>>,
+    sum: Box<ByteTables<3>>,
 }
 
 impl Interpolation {
-    fn new(domain: &Domain) -> Self {
-        let mut tables = vec![[[0u32; 3]; 256]; 12];
-        for column in 1..4 {
-            for byte in 0..4 {
-                let table = &mut tables[(column - 1) * 4 + byte];
-                let basis: [[u32; 3]; 8] = std::array::from_fn(|bit| {
-                    std::array::from_fn(|sample| {
-                        domain.field.multiply(
-                            domain.off_weights[sample][column],
-                            1u128 << (8 * byte + bit),
-                        ) as u32
-                    })
-                });
-                for value in 1usize..256 {
-                    let bit = value.trailing_zeros() as usize;
-                    for sample in 0..3 {
-                        table[value][sample] =
-                            table[value & (value - 1)][sample] ^ basis[bit][sample];
-                    }
-                }
-            }
+    pub(super) fn new(domain: &Domain) -> Self {
+        debug_assert_eq!(domain.kappa, 4);
+        let at_first = &domain.off_weights[0];
+        let first = at_first[1] ^ at_first[3];
+        let second = at_first[2] ^ at_first[3];
+        // Sample j is the translate of node j. After adding P(j), the
+        // coefficients on P(1)+P(0) and P(2)+P(0) are independent of j.
+        let sum = std::array::from_fn(|sample| {
+            let weights = &domain.off_weights[sample];
+            debug_assert_eq!(first, weights[1] ^ weights[3] ^ u128::from(sample == 1));
+            debug_assert_eq!(second, weights[2] ^ weights[3] ^ u128::from(sample == 2));
+            weights[3]
+        });
+        Self {
+            first_difference: byte_tables(domain.field, [first]),
+            second_difference: byte_tables(domain.field, [second]),
+            sum: byte_tables(domain.field, sum),
         }
-        Self { tables }
     }
 
     #[inline]
-    fn pair(&self, a: &[u32; 4], b: &[u32; 4]) -> ([u32; 3], [u32; 3]) {
-        let mut out_a = [a[0]; 3];
-        let mut out_b = [b[0]; 3];
-        for column in 1..4 {
-            let da = (a[column] ^ a[0]).to_le_bytes();
-            let db = (b[column] ^ b[0]).to_le_bytes();
-            for byte in 0..4 {
-                let table = &self.tables[(column - 1) * 4 + byte];
-                let va = table[da[byte] as usize];
-                let vb = table[db[byte] as usize];
-                for sample in 0..3 {
-                    out_a[sample] ^= va[sample];
-                    out_b[sample] ^= vb[sample];
-                }
+    fn evaluate(&self, &[a, b, c, d]: &[u32; 4]) -> [u32; 3] {
+        let first = (a ^ b).to_le_bytes();
+        let second = (a ^ c).to_le_bytes();
+        let sum = (a ^ b ^ c ^ d).to_le_bytes();
+        let mut shared = 0;
+        let mut values = [a, b, c];
+        for byte in 0..4 {
+            shared ^= self.first_difference[byte][first[byte] as usize][0];
+            shared ^= self.second_difference[byte][second[byte] as usize][0];
+            let translated = self.sum[byte][sum[byte] as usize];
+            for (value, translation) in values.iter_mut().zip(translated) {
+                *value ^= translation;
             }
         }
-        (out_a, out_b)
+        values.map(|value| value ^ shared)
+    }
+
+    #[inline]
+    pub(super) fn pair(&self, a: &[u32; 4], b: &[u32; 4]) -> ([u32; 3], [u32; 3]) {
+        (self.evaluate(a), self.evaluate(b))
     }
 }
 
 /// Coefficients below the implicit leading one. Degree two uses three field
 /// products via Karatsuba; additions and the fixed monic terms are XORs.
 #[inline]
-fn monic_product(a: [u32; 2], b: [u32; 2], degree: usize, field: &FastField) -> [u32; 4] {
+pub(super) fn monic_product(
+    a: [u32; 2],
+    b: [u32; 2],
+    degree: usize,
+    field: &FastField,
+) -> [u32; 4] {
     let p0 = field.multiply(a[0] as u128, b[0] as u128) as u32;
     if degree == 1 {
         return [p0, a[0] ^ b[0], 0, 0];
@@ -79,11 +113,51 @@ fn monic_product(a: [u32; 2], b: [u32; 2], degree: usize, field: &FastField) -> 
     [p0, cross ^ p0 ^ p11, p11 ^ a[0] ^ b[0], a[1] ^ b[1]]
 }
 
+#[inline]
+fn lagrange_forms([a, b, c, d]: [u32; 4], modulus: u32) -> [u32; 5] {
+    let times_x = |x: u32| (x << 1) ^ (modulus & 0u32.wrapping_sub(x >> 31));
+    let difference = b ^ d;
+    let shifted = times_x(c ^ d);
+    let s = a ^ b ^ c ^ d;
+    let t = difference ^ shifted;
+    let u = difference ^ times_x(shifted);
+    [s, t, u, s ^ t, s ^ u]
+}
+
+#[inline]
+fn high_terms<const DEGREE: usize>(
+    a: &[[u32; 2]; 4],
+    b: &[[u32; 2]; 4],
+    modulus: u32,
+) -> [[u64; 3]; 3] {
+    // With nodes 0, 1, t, 1+t, the unnormalized cubic, quadratic and
+    // linear coefficients are S, T and U+7S respectively. The 7S cross
+    // terms cancel in p4. Common monic fingerprint terms cancel in all
+    // three forms. Five products recover p4, p5 and p6 by polarization.
+    let forms = |row: &[[u32; 2]; 4], i| lagrange_forms(row.map(|entry| entry[i]), modulus);
+    let multiply = |a: u32, b: u32| carryless(u64::from(a), u64::from(b)) as u64;
+    let a0 = forms(a, 0);
+    let b0 = forms(b, 0);
+    let mut terms = [[0; 5]; 3];
+    for i in 0..5 {
+        terms[0][i] = multiply(a0[i], b0[i]);
+    }
+    if DEGREE == 2 {
+        let a1 = forms(a, 1);
+        let b1 = forms(b, 1);
+        for i in 0..5 {
+            terms[2][i] = multiply(a1[i], b1[i]);
+            terms[1][i] = multiply(a0[i] ^ a1[i], b0[i] ^ b1[i]) ^ terms[0][i] ^ terms[2][i];
+        }
+    }
+    terms.map(|[s, t, u, st, su]| [su ^ s ^ u ^ t, st ^ s ^ t, s])
+}
+
 struct Scratch {
     parents: Option<Polys>,
-    // These are coefficient arrays only, not monic sample polynomials: their
-    // highest nonmonic term is omitted and recovered from aggregated parents.
-    samples: Polys,
+    // Three polynomials in the fingerprint variable. For supplementary
+    // samples, higher terms are recovered from the parent columns.
+    products: Polys,
 }
 
 impl Scratch {
@@ -97,22 +171,47 @@ impl Scratch {
         };
         Self {
             parents: generate_parents.then(|| polys(4, 2 * degree)),
-            samples: polys(3, 2 * degree - 1),
+            products: polys(3, 2 * degree - 1),
         }
     }
 
-    fn fill(
+    fn fill<const DIRECT: bool, const DEGREE: usize>(
         &mut self,
         prev: &Polys,
         start: usize,
-        interpolation: &Interpolation,
+        interpolation: Option<&Interpolation>,
         field: &FastField,
+        simd_quotient: bool,
     ) {
-        let degree = prev.degree;
-        let rows = self.samples.count / 3;
+        let degree = DEGREE;
+        debug_assert_eq!(prev.degree, degree);
+        let modulus = field.multiply_by_x(1 << 31) as u32;
+        let rows = self.products.count / 3;
         let row_bytes = 8 * prev.stride;
         let input = &prev.bytes[start * row_bytes..(start + rows) * row_bytes];
-        for (row, input) in input.chunks_exact(row_bytes).enumerate() {
+        let first = if DIRECT && simd_quotient && self.parents.is_none() {
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            ))]
+            {
+                avx512::fill_prefix::<DEGREE>(input, &mut self.products.bytes, field)
+            }
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            )))]
+            {
+                0
+            }
+        } else {
+            0
+        };
+        for (row, input) in input.chunks_exact(row_bytes).enumerate().skip(first) {
             let mut a = [[0u32; 2]; 4];
             let mut b = [[0u32; 2]; 4];
             for column in 0..4 {
@@ -137,10 +236,26 @@ impl Scratch {
                     }
                 }
             }
+            if DIRECT {
+                let terms = high_terms::<DEGREE>(&a, &b, modulus);
+                let coefficients = 2 * degree - 1;
+                let start = row * 3 * coefficients * 4;
+                let output = &mut self.products.bytes[start..start + 3 * coefficients * 4];
+                for (channel, term) in output.chunks_exact_mut(coefficients * 4).enumerate() {
+                    for (bytes, coefficients) in term.chunks_exact_mut(4).zip(terms) {
+                        bytes.copy_from_slice(
+                            &field.reduce_product32(coefficients[channel]).to_le_bytes(),
+                        );
+                    }
+                }
+                continue;
+            }
             let mut mixed_a = [[0u32; 2]; 3];
             let mut mixed_b = [[0u32; 2]; 3];
             for nu in 0..degree {
-                let (a, b) = interpolation.pair(&a.map(|x| x[nu]), &b.map(|x| x[nu]));
+                let (a, b) = interpolation
+                    .unwrap()
+                    .pair(&a.map(|x| x[nu]), &b.map(|x| x[nu]));
                 for sample in 0..3 {
                     mixed_a[sample][nu] = a[sample];
                     mixed_b[sample][nu] = b[sample];
@@ -148,8 +263,8 @@ impl Scratch {
             }
             for sample in 0..3 {
                 let product = monic_product(mixed_a[sample], mixed_b[sample], degree, field);
-                let begin = (row * 3 + sample) * self.samples.stride;
-                for (out, coefficient) in self.samples.bytes[begin..begin + self.samples.stride]
+                let begin = (row * 3 + sample) * self.products.stride;
+                for (out, coefficient) in self.products.bytes[begin..begin + self.products.stride]
                     .chunks_exact_mut(4)
                     .zip(product)
                 {
@@ -160,6 +275,57 @@ impl Scratch {
     }
 }
 
+/// Form and consume sample coefficients in one pass. Multiplying the raw
+/// carryless sample product by a K32 weight coordinate and reducing the dot
+/// at the end gives the same field result as reducing every sample first.
+fn sample_dot<const DEGREE: usize, const CHANNELS: usize, const ROW_BYTES: usize>(
+    bytes: &[u8],
+    interpolation: &Interpolation,
+    weights: &aggregate_tower::Weights,
+) -> Vec<F128> {
+    debug_assert_eq!(ROW_BYTES, 8 * DEGREE * 4);
+    debug_assert_eq!(CHANNELS, 3 * (2 * DEGREE - 1));
+    let mut dots = [[0u128; 4]; CHANNELS];
+    for (row, input) in bytes.as_chunks::<ROW_BYTES>().0.iter().enumerate() {
+        let (words, _) = input.as_chunks::<4>();
+        let mut mixed_a = [[0u32; DEGREE]; 3];
+        let mut mixed_b = [[0u32; DEGREE]; 3];
+        for nu in 0..DEGREE {
+            let a = std::array::from_fn(|c| u32::from_le_bytes(words[c * DEGREE + nu]));
+            let b = std::array::from_fn(|c| u32::from_le_bytes(words[(4 + c) * DEGREE + nu]));
+            let (a, b) = interpolation.pair(&a, &b);
+            for sample in 0..3 {
+                mixed_a[sample][nu] = a[sample];
+                mixed_b[sample][nu] = b[sample];
+            }
+        }
+        let weight = weights.coordinates(row).map(u64::from);
+        let multiply = |a, b| carryless(u64::from(a), u64::from(b)) as u64;
+        for sample in 0..3 {
+            let a = mixed_a[sample];
+            let b = mixed_b[sample];
+            let p0 = multiply(a[0], b[0]);
+            let offset = sample * (2 * DEGREE - 1);
+            for (sum, &w) in dots[offset].iter_mut().zip(&weight) {
+                *sum ^= carryless(p0, w);
+            }
+            if DEGREE == 2 {
+                let p11 = multiply(a[1], b[1]);
+                let cross = multiply(a[0] ^ a[1], b[0] ^ b[1]);
+                let p1 = cross ^ p0 ^ p11;
+                let p2 = p11 ^ u64::from(a[0] ^ b[0]);
+                for (sum, &w) in dots[offset + 1].iter_mut().zip(&weight) {
+                    *sum ^= carryless(p1, w);
+                }
+                for (sum, &w) in dots[offset + 2].iter_mut().zip(&weight) {
+                    *sum ^= carryless(p2, w);
+                }
+            }
+        }
+    }
+    dots.into_iter().map(|p| weights.compose_wide(p)).collect()
+}
+
 /// Exactly the columns and samples obtained by materializing the next layer
 /// and all off-domain products, then calling `aggregate` on each. `parent`
 /// optionally reuses that already-prepared next layer, avoiding recomputation.
@@ -167,7 +333,115 @@ impl Scratch {
 /// No transcript calls, challenge restrictions, or witness-dependent pruning
 /// occur here. Boolean challenge coordinates and zero-padded sources retain
 /// the same equality weights as the materialized path.
+#[cfg(test)]
 pub(super) fn columns_and_samples(
+    prev: &Polys,
+    parent: Option<&Polys>,
+    domain: &Domain,
+    point: &[F128],
+    powers: &[F128],
+) -> (Vec<F128>, Vec<F128>) {
+    columns_and_products::<false>(prev, parent, domain, point, powers)
+}
+
+/// Return the column claims and the monomial coefficients of the quotient.
+pub(super) fn columns_and_quotient(
+    prev: &Polys,
+    parent: Option<&Polys>,
+    domain: &Domain,
+    point: &[F128],
+    powers: &[F128],
+) -> (Vec<F128>, Vec<F128>) {
+    columns_and_products::<true>(prev, parent, domain, point, powers)
+}
+
+/// Initialize the public K32 tower before an online Hadamard proof.
+pub(super) fn warmup_hadamard() {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    let _ = aggregate_tower::prepare(&[]);
+}
+
+/// Produce the four ordinary columns and the three monomial quotient
+/// coefficients, using the same K32 product forms as a grand-product leaf.
+pub(super) fn hadamard(
+    a: &[F128],
+    b: &[F128],
+    rows: &[[F128; 2]],
+    domain: &Domain,
+) -> Option<(Vec<F128>, Vec<F128>)> {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    {
+        if a.len() < 64
+            || a.len() != b.len()
+            || !a.len().is_power_of_two()
+            || rows.len() != a.len().ilog2() as usize
+            || domain.base.base.bits != 32
+        {
+            return None;
+        }
+
+        // The row tensor is low-bit-first. Preserve both coordinates even
+        // when their sum is zero, and reuse the low table across high blocks.
+        use flock_core::pcs::functional::row_weights;
+        let jobs = rayon::current_num_threads().next_power_of_two();
+        let low_bits = (rows.len().saturating_sub(jobs.ilog2() as usize)).clamp(2, 9);
+        let (low, high) = rows.split_at(low_bits);
+        let low = row_weights(low);
+        let high = row_weights(high);
+        let weights = aggregate_tower::prepare(&low)?;
+        let blocks = high.len().div_ceil(jobs.saturating_mul(4));
+        let zero = [F128::ZERO; 7];
+        let sums = high
+            .par_chunks(blocks)
+            .enumerate()
+            .map(|(chunk, high)| {
+                let mut sums = zero;
+                for (block, &scale) in high.iter().enumerate() {
+                    if scale.is_zero() {
+                        continue;
+                    }
+                    let start = (chunk * blocks + block) * low.len();
+                    let end = start + low.len();
+                    let products = avx512::hadamard_block(
+                        &a[start..end],
+                        &b[start..end],
+                        &weights,
+                        domain.base,
+                    );
+                    for (sum, product) in sums.iter_mut().zip(products) {
+                        *sum += product * scale;
+                    }
+                }
+                sums
+            })
+            .reduce(
+                || zero,
+                |left, right| std::array::from_fn(|i| left[i] + right[i]),
+            );
+        let [a, b, c, d, p4, p5, p6] = sums;
+        return Some((
+            vec![a, b, c, d],
+            domain.quotient_from_high_terms([p4, p5, p6]),
+        ));
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (a, b, rows, domain);
+        None
+    }
+}
+
+fn columns_and_products<const DIRECT: bool>(
     prev: &Polys,
     parent: Option<&Polys>,
     domain: &Domain,
@@ -180,10 +454,12 @@ pub(super) fn columns_and_samples(
     assert_eq!(prev.stride, prev.degree * 4);
     assert_eq!(prev.bytes.len(), prev.count * prev.stride);
     assert_eq!(prev.count % 8, 0);
-    assert_eq!(domain.off_weights.len(), 3);
-    for weights in &domain.off_weights {
-        assert_eq!(weights.len(), 4);
-        assert_eq!(weights.iter().fold(0, |sum, &value| sum ^ value), 1);
+    if !DIRECT {
+        assert_eq!(domain.off_weights.len(), 3);
+        for weights in &domain.off_weights {
+            assert_eq!(weights.len(), 4);
+            assert_eq!(weights.iter().fold(0, |sum, &value| sum ^ value), 1);
+        }
     }
     let rows = prev.count / 8;
     assert!(rows.is_power_of_two());
@@ -201,34 +477,168 @@ pub(super) fn columns_and_samples(
 
     let eq = SplitEqGhash::with_n_hi(point, point.len() / 2);
     assert_eq!(eq.lo.len() * eq.hi.len(), rows);
-    let interpolation = Interpolation::new(domain);
-    let parent_plan = parent.map(|p| aggregate_kernel::Plan::new(p, 4, domain.base, &eq.lo));
+    let interpolation = (!DIRECT).then(|| Interpolation::new(domain));
+    let simd_quotient = DIRECT
+        && cfg!(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        ));
     let parent_count = 4 * degree;
     let sample_count = 3 * (degree - 1);
+    // Both parent and sample dots use the same low tensor. A tower split
+    // of that tensor is independent of the coefficient tiles and is shared
+    // by every high block.
+    let tower = (cfg!(all(
+        target_arch = "x86_64",
+        target_feature = "pclmulqdq",
+        not(target_feature = "vpclmulqdq")
+    )) && eq.lo.len() >= 32)
+        .then(|| aggregate_tower::prepare(&eq.lo))
+        .flatten();
+    let parent_plan = parent
+        .filter(|_| tower.is_none())
+        .map(|p| aggregate_kernel::Plan::new(p, 4, domain.base, &eq.lo));
+    let fused_samples = !DIRECT
+        && parent.is_some()
+        && tower.is_some()
+        && cfg!(all(
+            target_arch = "x86_64",
+            target_feature = "pclmulqdq",
+            not(target_feature = "vpclmulqdq")
+        ));
+    // A quotient row covers eight source values. Use the fused kernel from
+    // 2^22 source values, leaving smaller instances on the tiled path.
+    let fused_quotient_weights = (simd_quotient
+        && prev.degree == 1
+        && parent_plan.is_some()
+        && eq.lo.len() >= 4
+        && rows >= 1 << 19)
+        .then(|| aggregate_tower::prepare(&eq.lo))
+        .flatten();
     let jobs = rayon::current_num_threads().max(1).saturating_mul(4);
     let chunk_len = eq.hi.len().div_ceil(jobs).max(1);
+    let skip_zero = rows >= 1 << 16;
+    let children_block_bytes = eq.lo.len() * 8 * prev.stride;
+    let parent_block_bytes = eq.lo.len() * parent_count * 4;
     let coefficients = eq
         .hi
         .par_chunks(chunk_len)
         .enumerate()
         .map(|(chunk, hi_weights)| {
-            let mut scratch = Scratch::new(eq.lo.len(), prev.degree, parent.is_none());
+            let mut scratch = (!fused_samples && fused_quotient_weights.is_none())
+                .then(|| Scratch::new(eq.lo.len(), prev.degree, parent.is_none()));
             let mut sums = vec![F128::ZERO; parent_count + sample_count];
             for (offset, &hi) in hi_weights.iter().enumerate() {
-                let start = (chunk * chunk_len + offset) * eq.lo.len();
-                scratch.fill(prev, start, &interpolation, domain.base);
-                let columns = match &parent_plan {
-                    Some(plan) => plan.block(start),
-                    None => aggregate_kernel::Plan::new(
-                        scratch.parents.as_ref().unwrap(),
-                        4,
-                        domain.base,
-                        &eq.lo,
+                let block = chunk * chunk_len + offset;
+                let start = block * eq.lo.len();
+                // A zero coefficient tile contributes no non-leading product
+                // coefficient. The shared monic terms are restored below.
+                if skip_zero
+                    && super::projection_kernel::zero_tile(
+                        &prev.bytes[block * children_block_bytes..][..children_block_bytes],
                     )
-                    .block(0),
+                    && parent.is_none_or(|parent| {
+                        super::projection_kernel::zero_tile(
+                            &parent.bytes[block * parent_block_bytes..][..parent_block_bytes],
+                        )
+                    })
+                {
+                    continue;
+                }
+                if let Some(scratch) = &mut scratch {
+                    match prev.degree {
+                        1 => scratch.fill::<DIRECT, 1>(
+                            prev,
+                            start,
+                            interpolation.as_ref(),
+                            domain.base,
+                            simd_quotient,
+                        ),
+                        2 => scratch.fill::<DIRECT, 2>(
+                            prev,
+                            start,
+                            interpolation.as_ref(),
+                            domain.base,
+                            simd_quotient,
+                        ),
+                        _ => unreachable!("unsupported K32 child degree"),
+                    }
+                }
+                let (columns, samples) = if let Some(weights) = &fused_quotient_weights {
+                    #[cfg(all(
+                        target_arch = "x86_64",
+                        target_feature = "avx512f",
+                        target_feature = "avx512bw",
+                        target_feature = "vpclmulqdq"
+                    ))]
+                    {
+                        let first = start * 32;
+                        let input = &prev.bytes[first..first + eq.lo.len() * 32];
+                        (
+                            parent_plan.as_ref().unwrap().block(start),
+                            avx512::degree_one_tower_dot(input, weights, domain.base).to_vec(),
+                        )
+                    }
+                    #[cfg(not(all(
+                        target_arch = "x86_64",
+                        target_feature = "avx512f",
+                        target_feature = "avx512bw",
+                        target_feature = "vpclmulqdq"
+                    )))]
+                    {
+                        let _ = weights;
+                        unreachable!("fused quotient requires native K32 SIMD")
+                    }
+                } else if let Some(tower) = &tower {
+                    let parent_bytes = match parent {
+                        Some(parent) => {
+                            let left = start * parent_count * 4;
+                            &parent.bytes[left..left + eq.lo.len() * parent_count * 4]
+                        }
+                        None => &scratch.as_ref().unwrap().parents.as_ref().unwrap().bytes,
+                    };
+                    let samples = if let Some(scratch) = &scratch {
+                        aggregate_tower::block(&scratch.products.bytes, sample_count, tower)
+                    } else {
+                        let stride = 8 * prev.stride;
+                        let bytes = &prev.bytes[start * stride..(start + eq.lo.len()) * stride];
+                        match prev.degree {
+                            1 => sample_dot::<1, 3, 32>(
+                                bytes,
+                                interpolation.as_ref().unwrap(),
+                                tower,
+                            ),
+                            2 => sample_dot::<2, 9, 64>(
+                                bytes,
+                                interpolation.as_ref().unwrap(),
+                                tower,
+                            ),
+                            _ => unreachable!("unsupported K32 child degree"),
+                        }
+                    };
+                    (
+                        aggregate_tower::block(parent_bytes, parent_count, tower),
+                        samples,
+                    )
+                } else {
+                    let scratch = scratch.as_ref().unwrap();
+                    let columns = match &parent_plan {
+                        Some(plan) => plan.block(start),
+                        None => aggregate_kernel::Plan::new(
+                            scratch.parents.as_ref().unwrap(),
+                            4,
+                            domain.base,
+                            &eq.lo,
+                        )
+                        .block(0),
+                    };
+                    let samples =
+                        aggregate_kernel::Plan::new(&scratch.products, 3, domain.field, &eq.lo)
+                            .block(0);
+                    (columns, samples)
                 };
-                let samples =
-                    aggregate_kernel::Plan::new(&scratch.samples, 3, domain.field, &eq.lo).block(0);
                 for (sum, value) in sums.iter_mut().zip(columns.into_iter().chain(samples)) {
                     *sum += value * hi;
                 }
@@ -255,6 +665,18 @@ pub(super) fn columns_and_samples(
                 })
         })
         .collect();
+    if DIRECT {
+        let high_terms = std::array::from_fn(|channel| {
+            let start = parent_count + channel * (degree - 1);
+            coefficients[start..start + degree - 1]
+                .iter()
+                .zip(powers)
+                .fold(F128::ZERO, |sum, (&coefficient, &power)| {
+                    sum + coefficient * power
+                })
+        });
+        return (columns, domain.quotient_from_high_terms(high_terms));
+    }
     let samples = coefficients[parent_count..]
         .chunks_exact(degree - 1)
         .enumerate()
@@ -284,6 +706,23 @@ mod tests {
         packed::{aggregate, prepare_parent_layer, prepare_parent_samples},
     };
     use flock_field::test_rng::Rng;
+
+    #[test]
+    fn factored_interpolation_matches_dense_on_all_input_basis_vectors() {
+        let domain = Domain::new(FastField::for_width(32).unwrap());
+        let interpolation = Interpolation::new(&domain);
+        for bit in 0..128 {
+            let mut row = [0; 4];
+            row[bit / 32] = 1u32 << (bit % 32);
+            let expected = std::array::from_fn(|sample| {
+                domain.field.multiply(
+                    domain.off_weights[sample][bit / 32],
+                    u128::from(row[bit / 32]),
+                ) as u32
+            });
+            assert_eq!(interpolation.evaluate(&row), expected);
+        }
+    }
 
     fn children(log_rows: usize, degree: usize, kind: usize) -> Polys {
         let count = (1usize << log_rows) * 8;
@@ -341,11 +780,21 @@ mod tests {
                             aggregate(&parent, 4, domain.base, &point, &powers),
                             aggregate(&samples, 3, domain.field, &point, &powers),
                         );
+                        let expected_quotient = (
+                            expected.0.clone(),
+                            domain.quotient(&expected.0, &expected.1),
+                        );
                         for retained in [None, Some(&parent)] {
                             assert_eq!(
                                 columns_and_samples(&prev, retained, &domain, &point, &powers),
                                 expected,
                                 "degree={degree},log_rows={log_rows},kind={kind},point_kind={point_kind},retained={}",
+                                retained.is_some(),
+                            );
+                            assert_eq!(
+                                columns_and_quotient(&prev, retained, &domain, &point, &powers),
+                                expected_quotient,
+                                "direct quotient: degree={degree},log_rows={log_rows},kind={kind},point_kind={point_kind},retained={}",
                                 retained.is_some(),
                             );
                         }
@@ -410,12 +859,22 @@ mod tests {
                 aggregate(&parent, 4, domain.base, &point, &powers),
                 aggregate(&samples, 3, domain.field, &point, &powers),
             );
+            let expected_quotient = (
+                expected.0.clone(),
+                domain.quotient(&expected.0, &expected.1),
+            );
             for threads in [1, 4] {
                 let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
                     .build()
                     .unwrap();
                 for retained in [None, Some(&parent)] {
+                    assert_eq!(
+                        pool.install(|| columns_and_quotient(
+                            &prev, retained, &domain, &point, &powers
+                        )),
+                        expected_quotient,
+                    );
                     assert_eq!(
                         pool.install(|| columns_and_samples(
                             &prev, retained, &domain, &point, &powers

@@ -25,8 +25,8 @@ def parse_options(argv=None):
     return common.parse_options(SPEC, argv)
 
 
-def parse_worker(text, options, peak_rss_kib):
-    return common.parse_worker(text, options, peak_rss_kib, SPEC)
+def parse_worker(text, options, peak_rss_kib, *, direct_f128=False):
+    return common.parse_worker(text, options, peak_rss_kib, SPEC, direct_f128=direct_f128)
 
 
 def render_report(doc):

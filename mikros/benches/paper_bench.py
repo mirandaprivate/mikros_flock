@@ -29,6 +29,15 @@ SHARED_DIGESTS = ("fixture_digest_blake3", "circuit_digest_blake3", "r1cs_digest
                   "prepared_witness_blake3", "public_digest_blake3")
 FRI_BACKEND = "Additive FRI F128 equality"
 NATIVE_BACKEND = "native Ligerito Fast"
+LOOKUP_MATRIX_AUTHENTICATION = "committed Spartan-style sparse lookup for A/B; C=I"
+LOOKUP_PHASES = (
+    ("matrix_read_commit_ms", "Online read preparation and commitment"),
+    ("matrix_lookup_ms", "Sparse matrix lookup PIOP"),
+    ("matrix_pcs_open_ms", "Static and online read PCS openings"),
+    ("packed_opening_ms", "Witness opening reduction"),
+    ("witness_pcs_open_ms", "Witness FRI opening"),
+    ("offline_static_cache_refresh_ms", "Static matrix cache refresh (excluded)"),
+)
 # Canonical JSON receipt produced by setup.py for the pinned upstream archive.
 BINIUS_RECEIPT_SHA256 = "3f2dff62658fecd2d4f4a6177e950a219915e8220986c3ac7017133a76eb30dc"
 
@@ -38,15 +47,15 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def number(value):
-    require(type(value) in (int, float) and math.isfinite(value) and value > 0,
-            f"invalid positive measurement: {value!r}")
+def number(value, *, allow_zero=False):
+    require(type(value) in (int, float) and math.isfinite(value)
+            and (value >= 0 if allow_zero else value > 0), f"invalid measurement: {value!r}")
     return value
 
 
-def stats(values):
+def stats(values, *, allow_zero=False):
     require(values, "no measured samples")
-    values = [number(v) for v in values]
+    values = [number(v, allow_zero=allow_zero) for v in values]
     return {"median": statistics.median(values), "mean": statistics.mean(values),
             "min": min(values), "max": max(values), "count": len(values)}
 
@@ -75,6 +84,13 @@ def build_e2e_summary(reports):
                            "proof_bytes": proof_size(all_rows, "proof_bytes"),
                            "ram_mib": max(number(r["peak_rss_kib"]) for r in selected) / 1024,
                            "warmup_samples": len(all_rows) - len(measured)}
+        if system == "mikros" and any("matrix_lookup_ms" in r.get("timings", {}) for r in all_rows):
+            phases = {key: stats([r["timings"][key] for r in measured], allow_zero=True)
+                      for key, _ in LOOKUP_PHASES}
+            phases["prover_with_static_refresh_ms"] = stats([
+                r["prover_ms"] + r["timings"]["offline_static_cache_refresh_ms"] for r in measured
+            ])
+            systems[system]["lookup_breakdown"] = phases
         if any("constraint_breakdown" in r.get("timings", {}) for r in all_rows):
             for r in all_rows:
                 parts = r.get("timings", {}).get("constraint_breakdown", {})
@@ -144,7 +160,10 @@ def render_report(doc):
     if doc.get("mikros_pcs") == "fri":
         lines.insert(1, "PCS: Mikros additive FRI over F2^128; FLOCK native Ligerito Fast.")
         if doc["instances"] == 256:
-            lines.insert(2, "Mikros uses two 128-instance packed R1CS groups, public matrix checks, and one merged FRI opening.")
+            if doc.get("mikros_matrix") == "lookup":
+                lines.insert(2, "Mikros uses sparse A/B lookups with C=I and five FRI openings. FLOCK uses its native public matrices.")
+            else:
+                lines.insert(2, "Mikros uses two 128-instance packed R1CS groups, public matrix checks, and one merged FRI opening.")
     for system, row in doc["systems"].items():
         label = "Mikros FRI" if system == "mikros" and doc.get("mikros_pcs") == "fri" else LABELS[system]
         lines.append(f"{label:<16} {row['prover_ms']['median']:>13.3f} "
@@ -152,6 +171,11 @@ def render_report(doc):
                      f"{row['ram_mib']:>12.2f} {row['prover_ms']['count']:>9}")
     ratio = doc["systems"]["flock"]["prover_ms"]["median"] / doc["systems"]["mikros"]["prover_ms"]["median"]
     lines += ["", f"FLOCK/Mikros prover time: {ratio:.3f}x", ""]
+    if lookup := doc["systems"]["mikros"].get("lookup_breakdown"):
+        lines += ["Mikros lookup components", f"{'Component':<46} {'Median (ms)':>13}", "-" * 60]
+        for key, label in (*LOOKUP_PHASES, ("prover_with_static_refresh_ms", "Prover including static cache refresh")):
+            lines.append(f"{label:<46} {lookup[key]['median']:>13.3f}")
+        lines.append("")
     for system, row in doc["systems"].items():
         if "constraint_breakdown" not in row:
             continue
@@ -186,6 +210,8 @@ def parse_options(argv):
                    help="Mikros single-instance copy argument; FLOCK stays native")
     p.add_argument("--pcs", choices=("native", "fri"), default="native",
                    help="Mikros PCS (default: native); FLOCK stays native")
+    p.add_argument("--matrix", choices=("public", "lookup"), default="public",
+                   help="Mikros matrix authentication for 256-instance additive FRI")
     p.add_argument("--log-n", type=int, default=30)
     p.add_argument("--reps", type=int, default=10, help="Mikros/FLOCK measured proofs per process (default: 10); Binius always 1")
     p.add_argument("--warmups", type=int, default=1)
@@ -210,8 +236,6 @@ def parse_options(argv):
         p.error("multi_hash_fri_compare requires --instances 256")
     if o.hash_output_dir is not None and o.experiment != "multiple":
         p.error("--hash-output-dir requires the multiple-hash suite")
-    if o.experiment == "multiple":
-        o.hash_output_dir = (ROOT / (o.hash_output_dir or ROOT)).resolve()
     if min(o.threads, o.reps, o.batches, o.rss_runs) <= 0 or o.warmups < 0:
         p.error("threads, reps, batches and rss-runs must be positive; warmups must be nonnegative")
     if not 14 <= o.log_n <= 30:
@@ -228,6 +252,11 @@ def parse_options(argv):
         p.error("--wiring public requires a single-instance hash experiment")
     if o.pcs == "fri" and (o.experiment == "hadamard" or o.wiring != "packed"):
         p.error("--pcs fri requires a hash experiment with --wiring packed")
+    if o.matrix == "lookup" and (o.pcs != "fri" or o.instances != 256 or o.experiment not in (*HASHES, "multiple")):
+        p.error("--matrix lookup requires a 256-instance hash comparison with --pcs fri")
+    if o.experiment == "multiple":
+        default_dir = ROOT / "target/paper-results" if o.matrix == "lookup" else ROOT
+        o.hash_output_dir = (ROOT / (o.hash_output_dir or default_dir)).resolve()
     if o.output is None:
         filename = f"compare_hadamard_2_{o.log_n}.log" if o.experiment == "hadamard" else (
             f"e2e_flock_{o.experiment}.log" if o.instances == 256 else f"single_hash_{o.experiment}_compare.log")
@@ -237,7 +266,11 @@ def parse_options(argv):
             filename = "single_hash_compare.log" if o.wiring == "packed" else "single_hash_public_wiring_compare.log"
         if o.experiment == "multiple":
             filename = "multiple-hash-fri-vs-flock.log"
-        if o.pcs == "fri" and o.instances == 1:
+        if o.matrix == "lookup":
+            filename = ("multiple-hash-fri-lookup-vs-flock.log" if o.experiment == "multiple"
+                        else f"e2e_flock_{o.experiment}_lookup.log")
+            o.output = ROOT / "target/paper-results" / filename
+        elif o.pcs == "fri" and o.instances == 1:
             o.output = ROOT / "target/paper-results" / ("single-hash-fri-vs-flock.log" if o.experiment == "single"
                         else f"single-{o.experiment}-fri-vs-flock.log")
         elif o.experiment == "multiple":
@@ -249,7 +282,11 @@ def parse_options(argv):
     o.output = o.output.resolve()
     if o.output.suffix != ".log":
         p.error("--output must end in .log (the JSON sidecar has suffix .json)")
-    if o.pcs == "fri" and o.output.parent == ROOT.resolve():
+    if o.matrix == "lookup":
+        public_report_names = {f"e2e_flock_{name}.log" for name in HASHES} | {"multiple-hash-fri-vs-flock.log"}
+        if o.output.name in public_report_names or o.output.parent == ROOT.resolve():
+            p.error("lookup comparisons must use a separate log outside the repository root")
+    elif o.pcs == "fri" and o.output.parent == ROOT.resolve():
         if o.instances != 256 or o.experiment not in HASHES or o.output.name != f"e2e_flock_{o.experiment}.log":
             p.error("Only 256-instance hash comparisons may refresh their matching root e2e_flock_<hash>.log")
     return o
@@ -293,6 +330,10 @@ def validate_pcs_metadata(meta, options, system):
             "PCS backend mismatch")
     require(all(isinstance(meta.get(k), str) and re.fullmatch(r"[0-9a-f]{64}", meta[k])
                 for k in SHARED_DIGESTS), "missing canonical statement/witness digests")
+    lookup = getattr(options, "matrix", "public") == "lookup"
+    if lookup and system == "flock":
+        require(meta.get("matrix_representation") in ("public_csc", "native_compact_walker"),
+                "FLOCK lookup comparison requires its native public matrices")
     if system == "mikros":
         key = "single_plonk" if options.instances == 1 else "multiple_r1cs"
         protocol = meta.get(key)
@@ -314,8 +355,12 @@ def validate_pcs_metadata(meta, options, system):
                     and type(meta.get("r1cs_k_log")) is int and 7 <= meta["r1cs_k_log"] <= 24
                     and protocol.get("witness_words") == (2 << meta["r1cs_k_log"]),
                     "multiple FRI packing or public R1CS dimensions mismatch")
-            claims = 1
+            claims = 5 if lookup else 1
             oracles = (("witness", "witness_words"),)
+            if lookup:
+                require(meta.get("matrix_representation") == "preprocessed_binary_coo"
+                        and protocol.get("matrix_authentication") == LOOKUP_MATRIX_AUTHENTICATION,
+                        "Mikros lookup comparison requires committed A/B matrix authentication")
         require(protocol.get("pcs_complete") is True and protocol.get("pcs_claims") == claims,
                 f"FRI must authenticate all {claims} committed oracle(s)")
         profile = protocol.get("pcs_profile")
@@ -330,14 +375,26 @@ def validate_pcs_metadata(meta, options, system):
                 and profile.get("query_security_scope") == "FRI query phase only; excludes folding and other protocol errors",
                 "invalid FRI query/rate profile")
         for prefix, words_key in oracles:
-            params = protocol.get(prefix + "_pcs_params")
-            require(isinstance(params, dict) and type(params.get("words")) is int
-                    and params["words"] > 0 and params["words"] & (params["words"] - 1) == 0
-                    and params["words"] == protocol.get(words_key)
-                    and type(params.get("log_words")) is int and params["log_words"] == params["words"].bit_length() - 1
-                    and params.get("native_queries") == profile["native_queries"]
-                    and params.get("log_inv_rate") == profile["log_inv_rate"],
-                    f"missing or inconsistent {prefix} FRI parameters")
+            words = protocol.get(words_key)
+            require(type(words) is int and words > 0, f"missing or inconsistent {prefix} FRI parameters")
+            validate_fri_oracle(protocol.get(prefix + "_pcs_params"), profile, prefix, words)
+        if lookup:
+            for carrier in ("static", "read"):
+                params = protocol.get("matrix_" + carrier + "_pcs_params")
+                require(isinstance(params, list) and len(params) == 2,
+                        f"missing {carrier} FRI parameters for both sparse matrices")
+                for side, oracle in zip(("A", "B"), params):
+                    validate_fri_oracle(oracle, profile, f"{side} {carrier}")
+
+
+def validate_fri_oracle(params, profile, label, words=None):
+    require(isinstance(params, dict) and type(params.get("words")) is int
+            and params["words"] > 0 and params["words"] & (params["words"] - 1) == 0
+            and (words is None or params["words"] == words)
+            and type(params.get("log_words")) is int and params["log_words"] == params["words"].bit_length() - 1
+            and params.get("native_queries") == profile["native_queries"]
+            and params.get("log_inv_rate") == profile["log_inv_rate"],
+            f"missing or inconsistent {label} FRI parameters")
 
 
 def parse_e2e_records(records, options, system, reps, warmups, validate=False):
@@ -359,6 +416,14 @@ def parse_e2e_records(records, options, system, reps, warmups, validate=False):
     if getattr(options, "pcs", "native") == "fri":
         require(all(r.get("system") == system and r.get("hash") == options.experiment for r in rows),
                 "E2E sample identity mismatch")
+    if system == "mikros" and getattr(options, "matrix", "public") == "lookup":
+        for r in rows:
+            times = r.get("timings", {})
+            require(times.get("pcs_complete") is True and times.get("pcs_claims") == 5
+                    and times.get("inner_openings") == 5,
+                    "lookup samples must verify one witness and four matrix FRI openings")
+            for phase, _ in LOOKUP_PHASES:
+                number(times.get(phase), allow_zero=phase == "offline_static_cache_refresh_ms")
     require(len(negative) == int(validate) and all(r["rejected"] == len(r["cases"]) > 0 for r in negative),
             "tamper validation did not complete")
     return meta, rows, negative
@@ -425,7 +490,8 @@ class Runner:
         if options.instances == 1 or getattr(options, "pcs", "native") == "fri":
             self.env["FLOCK_VERIFY_THREADS"] = "1"
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        self.folder = ROOT / "target/paper-results" / f"{options.experiment}-{stamp}-{time.time_ns()}"
+        mode = "-lookup" if getattr(options, "matrix", "public") == "lookup" else ""
+        self.folder = ROOT / "target/paper-results" / f"{options.experiment}{mode}-{stamp}-{time.time_ns()}"
         self.folder.mkdir(parents=True)
         self.commands = []
 
@@ -454,6 +520,8 @@ class Runner:
             command += ["--wiring", o.wiring]
         if system == "mikros" and getattr(o, "pcs", "native") == "fri":
             command += ["--pcs", "fri"]
+        if system == "mikros" and getattr(o, "matrix", "public") == "lookup":
+            command += ["--matrix", "lookup"]
         stdout, peak = self.run(name, command)
         records = [json.loads(line) for line in stdout.read_text().splitlines() if line.strip()]
         meta, rows, negative = parse_e2e_records(records, o, system, reps, warmups, validate)
@@ -568,6 +636,7 @@ def collect_experiment(o):
                       "verifier": "Complete non-deferred verification, including matrix and PCS checks; public-statement preprocessing excluded.",
                       "ram": f"Maximum of {o.batches} measurement-process GNU time peaks per system; includes setup, warmup, proving, verification and allocator retention."}
             if getattr(o, "pcs", "native") == "fri":
+                lookup = getattr(o, "matrix", "public") == "lookup"
                 protocol_key = "single_plonk" if o.instances == 1 else "multiple_r1cs"
                 fri_profile = next(r["metadata"][protocol_key]["pcs_profile"] for r in formal if r["metadata"]["system"] == "mikros")
                 reductions = "gate and copy reductions" if o.instances == 1 else "packed R1CS and public matrix reductions"
@@ -581,12 +650,18 @@ def collect_experiment(o):
                              "blake3": "BLAKE3 compression with standard IV, counter 0, block length 64 and flags 11; full 512-bit output"}[o.experiment]
                 scopes["workload"] = f"{o.instances} independent instance(s) of {operation}."
                 scopes["sampling"] = f"{o.reps} measured proofs after {o.warmups} excluded warmups in each of {o.batches} fresh processes per system."
+                if lookup:
+                    scopes["prover"] = ("Mikros includes the witness commitment, packed gate and image reductions, online read "
+                                        "gather and commitment, sparse lookups, grinding, opening reductions, and five FRI openings. "
+                                        "Static preprocessing, cache refresh, witness preparation, and transpose are measured separately. "
+                                        "FLOCK includes its native public-matrix proof and Ligerito Fast PCS.")
             measurement_plan = {s: {"measured_proofs": o.reps * o.batches, "excluded_warmups": o.warmups * o.batches,
                                     "fresh_ram_proofs": 0, "ram_reuses_measured_proof": True}
                                 for s in ("mikros", "flock")}
         doc = {"schema_version": 2, "experiment": o.experiment, "threads": o.threads, "instances": o.instances,
                "mikros_wiring": o.wiring if o.instances == 1 and o.experiment != "hadamard" else None,
                "mikros_pcs": getattr(o, "pcs", "native"),
+               "mikros_matrix": getattr(o, "matrix", "public"),
                "log_n": o.log_n, "flock_skip": 7, "mikros_kappa": 128, "reps": o.reps, "warmups": o.warmups,
                "batches": o.batches, "rss_runs": o.rss_runs, "cpu_affinity": runner.cpu,
                "measurement_scope": scopes, "measurement_plan": measurement_plan,
@@ -641,6 +716,7 @@ def collect_single_suite(o):
         return {"schema_version": 1, "experiment": o.experiment, "instances": o.instances,
                 "threads": o.threads, "mikros_wiring": o.wiring if o.instances == 1 else None, "flock_skip": 7,
                 "mikros_pcs": getattr(o, "pcs", "native"),
+                "mikros_matrix": getattr(o, "matrix", "public"),
                 "reps": o.reps, "warmups": o.warmups, "batches": o.batches,
                 "cpu_affinity": runner.cpu, "created_utc": datetime.now(timezone.utc).isoformat(),
                 "raw_data": str(o.output.with_suffix(".json")), "raw_directory": str(runner.folder),
@@ -653,6 +729,8 @@ def collect_single_suite(o):
 def render_single_report(doc):
     argument = ("packed R1CS" if doc.get("instances", 1) == 256 else
                 "packed permutation argument" if doc["mikros_wiring"] == "packed" else "public wiring")
+    if doc.get("mikros_matrix") == "lookup":
+        argument += " with A/B lookups"
     mode = "256-instance" if doc.get("instances", 1) == 256 else "Single-instance"
     heading = (f"{mode} hash comparison | {doc['threads']} thread(s) | "
                f"Mikros {'additive FRI, ' if doc.get('mikros_pcs') == 'fri' else ''}{argument} vs FLOCK skip-7\n"
@@ -670,7 +748,8 @@ def main(argv=None):
             # existing publisher in each hash's diagnostics directory.
             for name in HASHES:
                 child = doc["hashes"][name]
-                output = o.hash_output_dir / f"e2e_flock_{name}.log"
+                suffix = "_lookup" if o.matrix == "lookup" else ""
+                output = o.hash_output_dir / f"e2e_flock_{name}{suffix}.log"
                 child["raw_data"] = str(output.with_suffix(".json"))
                 publish_report(child, output, Path(child["raw_directory"]), render_report(child))
         text = render_single_report(doc)

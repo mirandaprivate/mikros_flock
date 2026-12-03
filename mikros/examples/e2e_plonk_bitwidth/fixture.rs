@@ -13,11 +13,29 @@ use serde::{Deserialize, Serialize};
 
 #[path = "../e2e_common/near_full_circuit.rs"]
 pub mod near_full_circuit;
+#[path = "../e2e_common/near_full_normalized.rs"]
+pub mod near_full_normalized;
+use near_full_normalized::NormalizedLayout;
 
 #[derive(Default)]
 pub struct Claims {
     pub witness: Vec<TensorClaim>,
     pub public: Vec<TensorClaim>,
+}
+
+/// Fixed copy policies for the single-instance comparisons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CopyMode {
+    #[default]
+    Default,
+    PaperPacked,
+    PaperDirectF128,
+}
+
+impl CopyMode {
+    pub fn is_paper(self) -> bool {
+        self != Self::Default
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -28,6 +46,10 @@ pub struct Circuit {
     pub io: u128,
     #[serde(default)]
     pub near_full: bool,
+    #[serde(default)]
+    pub normalized: bool,
+    #[serde(skip)]
+    pub copy_mode: CopyMode,
 }
 
 impl Circuit {
@@ -38,6 +60,8 @@ impl Circuit {
             seed,
             io: 0,
             near_full: false,
+            normalized: false,
+            copy_mode: CopyMode::Default,
         };
         c.validate()?;
         c.io = c.value(2, c.n() - 1);
@@ -51,21 +75,57 @@ impl Circuit {
             seed,
             io: 0,
             near_full: true,
+            normalized: false,
+            copy_mode: CopyMode::Default,
         };
         c.validate()?;
         c.io = near_full_circuit::public_output(log_gates, seed) as u128;
         Ok(c)
     }
 
+    pub fn new_near_full_normalized(
+        log_gates: usize,
+        value_bits: usize,
+        seed: u64,
+    ) -> Result<Self, String> {
+        let mut c = Self {
+            log_gates,
+            value_bits,
+            seed,
+            io: 0,
+            near_full: true,
+            normalized: true,
+            copy_mode: CopyMode::Default,
+        };
+        c.validate()?;
+        c.io = u128::from(near_full_circuit::public_output(log_gates, seed));
+        Ok(c)
+    }
+
+    pub fn normalized_layout(&self) -> NormalizedLayout {
+        debug_assert!(self.normalized);
+        NormalizedLayout::new(self.log_gates)
+    }
+
+    pub fn with_copy_mode(mut self, mode: CopyMode) -> Result<Self, String> {
+        self.copy_mode = mode;
+        self.validate()?;
+        Ok(self)
+    }
+
     pub fn circuit_name(&self) -> &'static str {
-        if self.near_full {
+        if self.normalized {
+            "near-full-normalized"
+        } else if self.near_full {
             "near-full"
         } else {
             "paired"
         }
     }
     pub fn genuine_gate_count(&self) -> usize {
-        if self.near_full {
+        if self.normalized {
+            self.normalized_layout().gate_count()
+        } else if self.near_full {
             near_full_circuit::gate_count(self.log_gates)
         } else {
             self.n()
@@ -86,18 +146,31 @@ impl Circuit {
         }
     }
     pub fn output_gate(&self) -> usize {
-        self.genuine_gate_count() - 1
+        if self.normalized {
+            self.normalized_layout().output_row()
+        } else {
+            self.genuine_gate_count() - 1
+        }
     }
 
     pub fn validate(&self) -> Result<(), String> {
         if !(14..=30).contains(&self.log_gates)
             || ![1, 2, 4, 8, 16, 32, 64, 128].contains(&self.value_bits)
             || (self.near_full && self.value_bits != 1)
+            || (self.normalized && !self.near_full)
         {
             return Err("PLONK bitwidth circuit dimensions".into());
         }
         if self.io > self.value_mask() || self.tag_bits() > 256 {
             return Err("PLONK bitwidth public output or tag dimensions".into());
+        }
+        if self.copy_mode.is_paper()
+            && (self.near_full || self.value_bits != 1 || self.tag_bits() != 32)
+        {
+            return Err(
+                "the single-instance comparison requires a paired binary circuit with 32-bit tags"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -121,22 +194,30 @@ impl Circuit {
         4 * self.n()
     }
     pub fn live_len(&self) -> usize {
-        3 * self.n() + 1
+        if self.normalized {
+            self.copy_len()
+        } else {
+            3 * self.n() + 1
+        }
     }
     pub fn tag_bits(&self) -> usize {
+        // Capacity of a direct position/value encoding, before random compression.
         (self.h() + self.value_bits).next_power_of_two()
     }
     pub fn copy_kappa(&self) -> usize {
         (128 / self.tag_bits()).max(1)
     }
     pub fn copy_field_bits(&self) -> usize {
-        self.tag_bits().max(128)
+        128
     }
     pub fn copy_mode(&self) -> &'static str {
+        if self.copy_mode == CopyMode::PaperDirectF128 {
+            return "dense_f128_same_tags";
+        }
         match self.tag_bits() {
             1..=64 => "packed",
             128 => "unpacked_f128",
-            256 => "unpacked_f256",
+            256 => "randomized_f128",
             _ => unreachable!("validated copy tag field"),
         }
     }
@@ -144,7 +225,11 @@ impl Circuit {
         self.h().div_ceil(self.value_bits)
     }
     pub fn public_blocks(&self) -> usize {
-        5 + 3 * self.label_digits()
+        self.label_block(3, 0)
+    }
+    pub fn label_block(&self, wire: usize, digit: usize) -> usize {
+        let first = if self.normalized { 0 } else { 5 };
+        first + wire * self.label_digits() + digit
     }
     pub fn public_words(&self) -> usize {
         (self.public_blocks().next_power_of_two() * self.wire_words()).max(1 << 15)
@@ -176,6 +261,9 @@ impl Circuit {
     }
 
     pub fn sigma(&self, index: usize) -> usize {
+        if self.normalized {
+            return self.normalized_layout().sigma(index);
+        }
         if self.near_full {
             return near_full_circuit::sigma(self.log_gates, index);
         }
@@ -245,6 +333,11 @@ impl Circuit {
     }
 
     pub fn witness(&self) -> Vec<F128> {
+        if self.normalized {
+            let mut z = self.normalized_layout().witness(self.seed);
+            z.resize(self.witness_words(), F128::ZERO);
+            return z;
+        }
         if self.near_full {
             return near_full_circuit::plonk_witness(self.log_gates, self.seed);
         }
@@ -267,6 +360,10 @@ impl Circuit {
     pub fn public(&self) -> Vec<F128> {
         let m = self.wire_words();
         let mut out = vec![F128::ZERO; self.public_words()];
+        if self.normalized {
+            self.write_normalized_labels(&mut out[..self.public_blocks() * m]);
+            return out;
+        }
         out[..self.public_blocks() * m]
             .par_chunks_mut(m)
             .enumerate()
@@ -291,12 +388,59 @@ impl Circuit {
         out
     }
 
+    fn write_normalized_labels(&self, out: &mut [F128]) {
+        use flock_core::bits::transpose_8_u64s_to_64_bytes;
+
+        const WORDS_PER_JOB: usize = 256;
+        let layout = self.normalized_layout();
+        let m = self.wire_words();
+        let digits = self.label_digits();
+        out.par_chunks_mut(digits * m)
+            .enumerate()
+            .for_each(|(wire, out)| {
+                // Each job owns matching tiles from all digit blocks. Compute
+                // each sigma image once and transpose directly into the PCS
+                // layout, without allocating a second label carrier.
+                let mut jobs = Vec::new();
+                jobs.resize_with(m.div_ceil(WORDS_PER_JOB), || Vec::with_capacity(digits));
+                for block in out.chunks_exact_mut(m) {
+                    for (job, tile) in jobs.iter_mut().zip(block.chunks_mut(WORDS_PER_JOB)) {
+                        job.push(tile);
+                    }
+                }
+                jobs.into_par_iter()
+                    .enumerate()
+                    .for_each(|(job, mut blocks)| {
+                        let start = wire * layout.n() + job * WORDS_PER_JOB * 128;
+                        for word in 0..blocks[0].len() {
+                            let mut planes = [[0u8; 16]; 32];
+                            for stripe in 0..16 {
+                                let offset = start + 128 * word + 8 * stripe;
+                                let labels = std::array::from_fn(|i| {
+                                    (layout.sigma(offset + i) as u64).to_le()
+                                });
+                                let mut bits = [0u8; 64];
+                                transpose_8_u64s_to_64_bytes(&labels, &mut bits);
+                                for digit in 0..digits {
+                                    planes[digit][stripe] = bits[digit];
+                                }
+                            }
+                            for (block, plane) in blocks.iter_mut().zip(planes) {
+                                block[word] = from_raw(u128::from_le_bytes(plane));
+                            }
+                        }
+                    });
+            });
+    }
+
     pub fn digest(&self) -> [u8; 32] {
         let mut hash = blake3::Hasher::new();
         hash.update(b"connected-alternating-subfield-mul-add-plonk-v1");
         hash.update(&(self.log_gates as u64).to_le_bytes());
         hash.update(&(self.value_bits as u64).to_le_bytes());
-        if self.near_full {
+        if self.normalized {
+            hash.update(near_full_normalized::RECIPE_DOMAIN);
+        } else if self.near_full {
             hash.update(near_full_circuit::RECIPE_DOMAIN);
             hash.update(&(self.independent_input_count() as u64).to_le_bytes());
             hash.update(&(self.genuine_gate_count() as u64).to_le_bytes());

@@ -1,16 +1,18 @@
-//! Section 5 packed opening frontend for the native FLOCK PCS.
+//! Section 5 packed opening frontend for a PCS over packed field elements.
 //!
-//! Every query sends its 128 column evaluations before any fresh, independent
-//! 128-coordinate projection is sampled. Projected claims in each committed
-//! group share one ordinary F128 inner-product reduction. Its one remaining
-//! canonical-basis MLE claim must be authenticated by the underlying PCS.
+//! A query with canonical column weights is already a packed inner product.
+//! The mixed protocol batches these queries with the arbitrary-column queries,
+//! whose 128 evaluations are bound before drawing independent projections.
+//! Each group leaves one canonical-basis MLE claim for the underlying PCS.
 //! Callers must bind the commitments before entering this protocol.
 
 use flock_core::{
     challenger::Challenger,
     pcs::{
         functional::{TensorClaim, row_weights},
-        ring_switch::{fold_1b_rows_naive, fold_1b_rows_split},
+        ring_switch::{
+            fold_1b_rows_naive, fold_1b_rows_split, fold_1b_rows_split_interleaved_2way,
+        },
         tensor_algebra::TensorAlgebra,
     },
     zerocheck::PaddingSpec,
@@ -23,7 +25,7 @@ use crate::{InnerProductProof, inner_product, lookup::BindingTable};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Proof {
-    /// Flattened in group order, then in that group's query order.
+    /// Arbitrary-column messages in group and query order, or all messages in a v1 proof.
     pub columns: Vec<Vec<F128>>,
     pub ips: Vec<InnerProductProof>,
 }
@@ -73,8 +75,12 @@ fn check_shape(logs: &[usize], claims: &[&[TensorClaim]]) -> Result<usize, Strin
     Ok(count)
 }
 
-fn bind_queries<C: Challenger>(logs: &[usize], claims: &[&[TensorClaim]], ch: &mut C) {
-    ch.observe_label(b"mikros-packed-opening-v1");
+fn bind_queries<C: Challenger>(logs: &[usize], claims: &[&[TensorClaim]], mixed: bool, ch: &mut C) {
+    ch.observe_label(if mixed {
+        b"mikros-packed-opening-mixed-v2"
+    } else {
+        b"mikros-packed-opening-v1"
+    });
     ch.observe_bytes(&(logs.len() as u64).to_le_bytes());
     for (&log, group) in logs.iter().zip(claims) {
         ch.observe_bytes(&(log as u64).to_le_bytes());
@@ -98,21 +104,25 @@ fn reference_enabled() -> Result<bool, String> {
     }
 }
 
+fn pinned_bit(pair: [F128; 2]) -> Option<usize> {
+    if pair == [F128::ONE, F128::ZERO] {
+        Some(0)
+    } else if pair == [F128::ZERO, F128::ONE] {
+        Some(1)
+    } else {
+        None
+    }
+}
+
 /// Strip only exact coordinate restrictions, never a nontrivial field scale:
 /// the later bit-coordinate projection is F2-linear, not F128-linear.
 fn active_block(rows: &[[F128; 2]], reference: bool) -> (usize, usize) {
     let mut active = rows.len();
     let mut offset = 0usize;
     if !reference {
-        while active != 0 {
-            let pair = rows[active - 1];
-            let bit = if pair == [F128::ONE, F128::ZERO] {
-                0
-            } else if pair == [F128::ZERO, F128::ONE] {
-                1
-            } else {
-                break;
-            };
+        while active != 0
+            && let Some(bit) = pinned_bit(rows[active - 1])
+        {
             active -= 1;
             offset |= bit << active;
         }
@@ -120,21 +130,87 @@ fn active_block(rows: &[[F128; 2]], reference: bool) -> (usize, usize) {
     (active, offset)
 }
 
+/// High pins select a contiguous block, and low pins select a strided
+/// subcube within it. In particular, the two packed R1CS identity claims
+/// respectively select the even and odd words of the shared witness.
+fn active_rows(rows: &[[F128; 2]], reference: bool) -> (&[[F128; 2]], usize, usize) {
+    let (end, mut offset) = active_block(rows, reference);
+    let mut start = 0;
+    if !reference {
+        while start < end
+            && let Some(bit) = pinned_bit(rows[start])
+        {
+            offset |= bit << start;
+            start += 1;
+        }
+    }
+    (&rows[start..end], offset, 1 << start)
+}
+
+fn build_row_weights(rows: &[[F128; 2]], reference: bool) -> Vec<F128> {
+    if reference {
+        row_weights(rows)
+    } else {
+        let high_first: Vec<_> = rows.iter().rev().copied().collect();
+        let mut weights = Vec::new();
+        crate::weights::fill_tensor(&high_first, &mut weights);
+        weights
+    }
+}
+
 fn columns(words: &[F128], rows: &[[F128; 2]], reference: bool) -> Vec<F128> {
-    let (active, offset) = active_block(rows, reference);
-    let words = &words[offset..offset + (1usize << active)];
-    let rows = &rows[..active];
+    let (rows, offset, stride) = active_rows(rows, reference);
+    let len = 1usize << rows.len();
+    let selected = &words[offset..offset + (len - 1) * stride + 1];
+    let compact;
+    let words = if stride == 1 {
+        selected
+    } else {
+        compact = selected.iter().step_by(stride).copied().collect::<Vec<_>>();
+        &compact
+    };
     if rows.len() < 4 {
-        fold_1b_rows_naive(words, &row_weights(rows))
+        fold_1b_rows_naive(words, &build_row_weights(rows, reference))
     } else {
         let split = rows.len().div_ceil(2).max(4).min(rows.len());
         fold_1b_rows_split(
             words,
-            &row_weights(&rows[..split]),
-            &row_weights(&rows[split..]),
+            &build_row_weights(&rows[..split], reference),
+            &build_row_weights(&rows[split..], reference),
             &PaddingSpec::dense(rows.len() + 7),
         )
     }
+}
+
+fn interleaved_columns(
+    words: &[F128],
+    first: &TensorClaim,
+    second: &TensorClaim,
+) -> Option<Vec<Vec<F128>>> {
+    let (a, rows) = first.rows.split_first()?;
+    let (b, other_rows) = second.rows.split_first()?;
+    // Leave smaller or already restricted suffixes to the ordinary support-aware folds.
+    if rows != other_rows
+        || rows.len() < 4
+        || pinned_bit(rows[0]).is_some()
+        || pinned_bit(rows[rows.len() - 1]).is_some()
+    {
+        return None;
+    }
+    let reverse = match (pinned_bit(*a), pinned_bit(*b)) {
+        (Some(0), Some(1)) => false,
+        (Some(1), Some(0)) => true,
+        _ => return None,
+    };
+    let split = rows.len().div_ceil(2).max(4);
+    let lo = build_row_weights(&rows[..split], false);
+    let hi = build_row_weights(&rows[split..], false);
+    let (even, odd) = fold_1b_rows_split_interleaved_2way(words, &lo, &hi);
+    Some(if reverse {
+        vec![odd, even]
+    } else {
+        vec![even, odd]
+    })
 }
 
 fn projected_target(columns: &[F128], projection: &[F128]) -> F128 {
@@ -151,9 +227,9 @@ fn projected_weights(
     rows: &[[F128; 2]],
     projection: &[F128],
     reference: bool,
-) -> (usize, Vec<F128>) {
-    let (active, offset) = active_block(rows, reference);
-    let weights = row_weights(&rows[..active]);
+) -> (usize, usize, Vec<F128>) {
+    let (rows, offset, stride) = active_rows(rows, reference);
+    let weights = build_row_weights(rows, reference);
     let table = BindingTable::new(projection);
     let project = |weight: &F128| {
         let mut bytes = [0u8; 16];
@@ -166,7 +242,7 @@ fn projected_weights(
     } else {
         weights.iter().map(project).collect()
     };
-    (offset, projected)
+    (offset, stride, projected)
 }
 
 /// Exact public MLE evaluation from the manuscript's small-matrix recursion.
@@ -210,18 +286,131 @@ fn terminal(mut high_point: Vec<F128>, value: F128) -> TensorClaim {
     }
 }
 
+fn direct_queries(queries: &[&TensorClaim]) -> Vec<bool> {
+    let basis = basis();
+    queries.iter().map(|q| q.columns == basis).collect()
+}
+
+enum Combination {
+    Direct(F128),
+    Projected(Vec<F128>),
+}
+
+struct OpeningTerm<'a> {
+    query: &'a TensorClaim,
+    combination: Combination,
+    target: F128,
+}
+
+impl OpeningTerm<'_> {
+    fn weights(&self, reference: bool) -> (usize, usize, Vec<F128>) {
+        match &self.combination {
+            Combination::Direct(coefficient) => {
+                let (rows, offset, stride) = active_rows(&self.query.rows, reference);
+                // Absorb the coefficient into the tensor before expanding it.
+                let mut factors = rows.to_vec();
+                let weights = if let Some(pair) = factors.last_mut() {
+                    pair[0] *= *coefficient;
+                    pair[1] *= *coefficient;
+                    build_row_weights(&factors, reference)
+                } else {
+                    vec![*coefficient]
+                };
+                (offset, stride, weights)
+            }
+            Combination::Projected(projection) => {
+                projected_weights(&self.query.rows, projection, reference)
+            }
+        }
+    }
+
+    fn weight_at(&self, point: &[F128]) -> F128 {
+        match &self.combination {
+            Combination::Direct(coefficient) => self
+                .query
+                .rows
+                .iter()
+                .zip(point)
+                .fold(*coefficient, |product, (&[a, b], &y)| {
+                    product * (a + (a + b) * y)
+                }),
+            Combination::Projected(projection) => {
+                public_evaluation(&self.query.rows, projection, point, false)
+            }
+        }
+    }
+}
+
+fn bind_messages_and_draw<'a, C: Challenger>(
+    queries: &[&'a TensorClaim],
+    direct: &[bool],
+    messages: &[Vec<F128>],
+    ch: &mut C,
+) -> Result<Vec<OpeningTerm<'a>>, String> {
+    debug_assert_eq!(queries.len(), direct.len());
+    debug_assert_eq!(
+        messages.len(),
+        direct.iter().filter(|&&direct| !direct).count()
+    );
+    let bit_queries = queries.iter().zip(direct).filter(|(_, direct)| !**direct);
+    for ((query, _), message) in bit_queries.zip(messages) {
+        if dot(&query.columns, message) != query.value {
+            return Err("packed opening column scalar mismatch".into());
+        }
+        ch.observe_f128_slice(message);
+    }
+    // Every input and every bit-column message is fixed before any draw.
+    // Each direct scalar and each coordinate projection has an independent coefficient.
+    let direct_count = queries.len() - messages.len();
+    let mut coefficients = if direct_count == 0 {
+        Vec::new().into_iter()
+    } else {
+        ch.sample_f128_vec(direct_count).into_iter()
+    };
+    let mut messages = messages.iter();
+    Ok(queries
+        .iter()
+        .zip(direct)
+        .map(|(&query, &direct)| {
+            let (combination, target) = if direct {
+                let coefficient = coefficients.next().expect("coefficient per direct query");
+                (Combination::Direct(coefficient), coefficient * query.value)
+            } else {
+                let message = messages.next().expect("column message per bit query");
+                let projection = ch.sample_f128_vec(128);
+                let target = projected_target(message, &projection);
+                (Combination::Projected(projection), target)
+            };
+            OpeningTerm {
+                query,
+                combination,
+                target,
+            }
+        })
+        .collect())
+}
+
 /// All groups' commitments must already be bound. Returned terminal claims
 /// are in group order and each refers to that group's whole packed vector.
 pub fn prove<C: Challenger>(
     groups: &[(&[F128], &[TensorClaim])],
     ch: &mut C,
 ) -> Result<(Proof, Vec<TensorClaim>), String> {
-    prove_impl(groups, reference_enabled()?, ch)
+    prove_impl(groups, reference_enabled()?, false, ch)
+}
+
+/// Opt in to batching canonical-column queries directly in the packed domain.
+pub fn prove_with_direct<C: Challenger>(
+    groups: &[(&[F128], &[TensorClaim])],
+    ch: &mut C,
+) -> Result<(Proof, Vec<TensorClaim>), String> {
+    prove_impl(groups, reference_enabled()?, true, ch)
 }
 
 fn prove_impl<C: Challenger>(
     groups: &[(&[F128], &[TensorClaim])],
     reference: bool,
+    mixed: bool,
     ch: &mut C,
 ) -> Result<(Proof, Vec<TensorClaim>), String> {
     if groups
@@ -235,50 +424,51 @@ fn prove_impl<C: Challenger>(
         .map(|(words, _)| words.len().ilog2() as usize)
         .collect();
     let claims: Vec<_> = groups.iter().map(|(_, claims)| *claims).collect();
-    let count = check_shape(&logs, &claims)?;
-    bind_queries(&logs, &claims, ch);
+    check_shape(&logs, &claims)?;
+    let queries: Vec<_> = claims.iter().flat_map(|group| group.iter()).collect();
+    let direct = if mixed {
+        direct_queries(&queries)
+    } else {
+        vec![false; queries.len()]
+    };
+    bind_queries(&logs, &claims, direct.contains(&true), ch);
     let jobs: Vec<_> = groups
         .iter()
         .flat_map(|(words, queries)| queries.iter().map(move |q| (*words, q)))
+        .zip(&direct)
+        .filter_map(|(job, &direct)| (!direct).then_some(job))
         .collect();
-    let messages: Vec<_> = jobs
-        .par_iter()
-        .map(|(words, q)| columns(words, &q.rows, reference))
-        .collect();
-    // No projection is sampled until every query's complete column message
-    // has been fixed. Independent full vectors prevent cross-query cancellation.
-    for ((_, q), message) in jobs.iter().zip(&messages) {
-        if dot(&q.columns, message) != q.value {
-            return Err("packed opening column scalar mismatch".into());
+    let paired = match (groups, jobs.as_slice()) {
+        ([(words, _)], [(_, first), (_, second)]) if !reference => {
+            interleaved_columns(words, first, second)
         }
-        ch.observe_f128_slice(message);
-    }
-    let projections: Vec<_> = (0..count).map(|_| ch.sample_f128_vec(128)).collect();
+        _ => None,
+    };
+    let messages = paired.unwrap_or_else(|| {
+        jobs.par_iter()
+            .map(|(words, q)| columns(words, &q.rows, reference))
+            .collect()
+    });
+    let terms = bind_messages_and_draw(&queries, &direct, &messages, ch)?;
     let mut ips = Vec::with_capacity(groups.len());
     let mut terminals = Vec::with_capacity(groups.len());
     let mut first = 0;
     for (group, &(words, queries)) in groups.iter().enumerate() {
         let last = first + queries.len();
         let mut combined = vec![F128::ZERO; words.len()];
-        let projected: Vec<_> = queries
+        let group_terms = &terms[first..last];
+        let weights: Vec<_> = group_terms
             .par_iter()
-            .zip(&projections[first..last])
-            .map(|(q, r)| projected_weights(&q.rows, r, reference))
+            .map(|term| term.weights(reference))
             .collect();
-        for (offset, weights) in projected {
-            for (out, value) in combined[offset..offset + weights.len()]
-                .iter_mut()
-                .zip(weights)
-            {
+        for (offset, stride, weights) in weights {
+            for (out, value) in combined[offset..].iter_mut().step_by(stride).zip(weights) {
                 *out += value;
             }
         }
-        let target = messages[first..last]
+        let target = group_terms
             .iter()
-            .zip(&projections[first..last])
-            .fold(F128::ZERO, |acc, (message, r)| {
-                acc + projected_target(message, r)
-            });
+            .fold(F128::ZERO, |acc, term| acc + term.target);
         // This catches an internal transpose/projection mistake before a
         // proof can leave the prover. The native initial pass is reused by IP.
         let (actual, initial) = inner_product::checked_initial_message_native(words, &combined);
@@ -315,8 +505,7 @@ pub fn verify<C: Challenger>(
     ch: &mut C,
 ) -> Result<Vec<TensorClaim>, String> {
     let count = check_shape(group_logs, claims)?;
-    if proof.columns.len() != count
-        || proof.columns.iter().any(|column| column.len() != 128)
+    if proof.columns.iter().any(|column| column.len() != 128)
         || proof.ips.len() != group_logs.len()
         || proof
             .ips
@@ -326,39 +515,36 @@ pub fn verify<C: Challenger>(
     {
         return Err("packed opening proof shape".into());
     }
-    bind_queries(group_logs, claims, ch);
-    for (q, message) in claims
-        .iter()
-        .flat_map(|group| group.iter())
-        .zip(&proof.columns)
-    {
-        if dot(&q.columns, message) != q.value {
-            return Err("packed opening column scalar mismatch".into());
+    let queries: Vec<_> = claims.iter().flat_map(|group| group.iter()).collect();
+    // Both proof formats have canonical lengths derived from the source claims.
+    // The distinct transcript labels prevent cross-format replay.
+    let direct = if proof.columns.len() == count {
+        vec![false; count]
+    } else {
+        let direct = direct_queries(&queries);
+        if proof.columns.len() != direct.iter().filter(|&&direct| !direct).count() {
+            return Err("packed opening proof shape".into());
         }
-        ch.observe_f128_slice(message);
-    }
-    let projections: Vec<_> = (0..count).map(|_| ch.sample_f128_vec(128)).collect();
+        direct
+    };
+    bind_queries(group_logs, claims, direct.contains(&true), ch);
+    let terms = bind_messages_and_draw(&queries, &direct, &proof.columns, ch)?;
     let mut first = 0;
     let mut terminals = Vec::with_capacity(group_logs.len());
     for (group, queries) in claims.iter().enumerate() {
         let last = first + queries.len();
-        let target = proof.columns[first..last]
+        let group_terms = &terms[first..last];
+        let target = group_terms
             .iter()
-            .zip(&projections[first..last])
-            .fold(F128::ZERO, |acc, (message, r)| {
-                acc + projected_target(message, r)
-            });
+            .fold(F128::ZERO, |acc, term| acc + term.target);
         ch.observe_label(b"mikros-packed-opening-group-v1");
         ch.observe_bytes(&(group as u64).to_le_bytes());
         let point = inner_product::verify(&proof.ips[group], target, ch)
             .map_err(|e| format!("packed opening inner product: {e:?}"))?;
         let low_point: Vec<_> = point.iter().rev().copied().collect();
-        let public_value = queries
+        let public_value = group_terms
             .iter()
-            .zip(&projections[first..last])
-            .fold(F128::ZERO, |acc, (q, r)| {
-                acc + public_evaluation(&q.rows, r, &low_point, false)
-            });
+            .fold(F128::ZERO, |acc, term| acc + term.weight_at(&low_point));
         if public_value != proof.ips[group].final_b {
             return Err("packed opening public terminal mismatch".into());
         }
@@ -419,6 +605,17 @@ mod tests {
                 }
                 if log > 1 && index < 2 {
                     rows[log - 2] = [F128::ZERO, F128::ONE];
+                }
+                if log > 2 {
+                    rows[0] = match index {
+                        0 => [F128::ONE, F128::ZERO],
+                        1 => [F128::ZERO, F128::ONE],
+                        4 => [F128::new(7, 11), F128::ZERO],
+                        _ => rows[0],
+                    };
+                }
+                if log > 3 && index < 2 {
+                    rows[1] = [F128::ZERO, F128::ONE];
                 }
                 let mut q = TensorClaim {
                     columns: rng.f128_vec(128),
@@ -485,8 +682,8 @@ mod tests {
             let claims: Vec<_> = queries.iter().map(Vec::as_slice).collect();
             let mut rc = FsChallenger::new(b"packed-opening-test");
             let mut pc = FsChallenger::new(b"packed-opening-test");
-            let (reference, rt) = prove_impl(&groups, true, &mut rc).unwrap();
-            let (proof, terminal) = prove_impl(&groups, false, &mut pc).unwrap();
+            let (reference, rt) = prove_impl(&groups, true, false, &mut rc).unwrap();
+            let (proof, terminal) = prove_impl(&groups, false, false, &mut pc).unwrap();
             assert_eq!(proof, reference);
             assert_eq!(terminal, rt);
             let mut vc = FsChallenger::new(b"packed-opening-test");
@@ -538,23 +735,135 @@ mod tests {
     }
 
     #[test]
+    fn direct_and_bit_claims_share_one_inner_product_per_group() {
+        let mut rng = Rng::new(0x90A8_174A);
+        let words = rng.f128_vec(128);
+        let mut mixed = queries(&words, &mut rng);
+        for index in [0, 2, 3, 4] {
+            mixed[index].columns = basis();
+            mixed[index].value = oracle(&words, &mixed[index]);
+        }
+        let scalar = [rng.f128()];
+        let direct = [TensorClaim {
+            columns: basis(),
+            rows: vec![],
+            value: scalar[0],
+        }];
+        let bit_only = queries(&words, &mut rng);
+        let groups = [
+            (scalar.as_slice(), direct.as_slice()),
+            (words.as_slice(), mixed.as_slice()),
+            (words.as_slice(), bit_only.as_slice()),
+        ];
+        let label = b"packed-mixed-opening";
+        let mut prover = FsChallenger::new(label);
+        let (proof, terminals) = prove_with_direct(&groups, &mut prover).unwrap();
+        assert_eq!(proof.columns.len(), 2 + bit_only.len());
+        assert_eq!(proof.ips.len(), groups.len());
+        let mut verifier = FsChallenger::new(label);
+        let logs = [0, 7, 7];
+        let claims = [direct.as_slice(), mixed.as_slice(), bit_only.as_slice()];
+        assert_eq!(
+            verify(&logs, &claims, &proof, &mut verifier).unwrap(),
+            terminals
+        );
+        assert_eq!(prover.sample_f128(), verifier.sample_f128());
+        for ((words, _), terminal) in groups.iter().zip(&terminals) {
+            assert_eq!(oracle(words, terminal), terminal.value);
+        }
+
+        // The two scalars preserve their sum, but each receives a fresh coefficient.
+        let mut bad_claims = mixed.clone();
+        bad_claims[0].value += F128::ONE;
+        bad_claims[2].value += F128::ONE;
+        let wrong = [
+            direct.as_slice(),
+            bad_claims.as_slice(),
+            bit_only.as_slice(),
+        ];
+        assert!(verify(&logs, &wrong, &proof, &mut FsChallenger::new(label)).is_err());
+        let bad_group = [(words.as_slice(), bad_claims.as_slice())];
+        assert!(prove_with_direct(&bad_group, &mut FsChallenger::new(label)).is_err());
+
+        let mut bad_proof = proof.clone();
+        bad_proof.columns[0][0] += mixed[1].columns[1];
+        bad_proof.columns[0][1] += mixed[1].columns[0];
+        assert!(verify(&logs, &claims, &bad_proof, &mut FsChallenger::new(label)).is_err());
+        let mut bad_proof = proof.clone();
+        bad_proof.columns.pop();
+        assert!(verify(&logs, &claims, &bad_proof, &mut FsChallenger::new(label)).is_err());
+
+        // Historical full-column proofs for the same inputs still replay in v1.
+        let (legacy, legacy_terms) = prove(&groups, &mut FsChallenger::new(label)).unwrap();
+        assert_eq!(legacy.columns.len(), 1 + mixed.len() + bit_only.len());
+        assert_eq!(
+            verify(&logs, &claims, &legacy, &mut FsChallenger::new(label)).unwrap(),
+            legacy_terms
+        );
+        let wrong_v1 = Proof {
+            columns: legacy.columns,
+            ips: proof.ips,
+        };
+        let wrong_v2 = Proof {
+            columns: proof.columns,
+            ips: legacy.ips,
+        };
+        for mixed_versions in [wrong_v1, wrong_v2] {
+            assert!(
+                verify(
+                    &logs,
+                    &claims,
+                    &mixed_versions,
+                    &mut FsChallenger::new(label)
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn complementary_column_pairs_preserve_mixed_proof_and_transcript() {
+        let mut rng = Rng::new(0xC31C_FE17);
+        let words = rng.f128_vec(1 << 11);
+        let suffix: Vec<_> = (0..10).map(|_| [rng.f128(), rng.f128()]).collect();
+        let mut terms: Vec<_> = [F128::ONE, F128::ZERO]
+            .into_iter()
+            .map(|bit| {
+                let mut rows = vec![[F128::ONE + bit, bit]];
+                rows.extend_from_slice(&suffix);
+                TensorClaim {
+                    columns: rng.f128_vec(128),
+                    rows,
+                    value: F128::ZERO,
+                }
+            })
+            .collect();
+        let mut direct = terms[0].clone();
+        direct.columns = basis();
+        terms.insert(1, direct);
+        for term in &mut terms {
+            term.value = oracle(&words, term);
+        }
+        let groups = [(words.as_slice(), terms.as_slice())];
+        let mut reference = FsChallenger::new(b"packed-interleaved-columns");
+        let mut prover = FsChallenger::new(b"packed-interleaved-columns");
+        let expected = prove_impl(&groups, true, true, &mut reference).unwrap();
+        let actual = prove_impl(&groups, false, true, &mut prover).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(prover.sample_f128(), reference.sample_f128());
+    }
+
+    #[test]
     fn malformed_groups_and_false_scalar_are_rejected() {
         let mut rng = Rng::new(0xA031);
         let words = rng.f128_vec(8);
         let mut claims = queries(&words, &mut rng);
         claims[0].value += F128::ONE;
-        assert!(prove_impl(&[(&words, &claims)], false, &mut FsChallenger::new(b"bad")).is_err());
+        assert!(prove(&[(&words, &claims)], &mut FsChallenger::new(b"bad")).is_err());
         claims[0].value += F128::ONE;
         claims[0].columns.pop();
-        assert!(prove_impl(&[(&words, &claims)], false, &mut FsChallenger::new(b"bad")).is_err());
-        assert!(prove_impl(&[], false, &mut FsChallenger::new(b"bad")).is_err());
-        assert!(
-            prove_impl(
-                &[(&words[..7], &claims)],
-                false,
-                &mut FsChallenger::new(b"bad")
-            )
-            .is_err()
-        );
+        assert!(prove(&[(&words, &claims)], &mut FsChallenger::new(b"bad")).is_err());
+        assert!(prove(&[], &mut FsChallenger::new(b"bad")).is_err());
+        assert!(prove(&[(&words[..7], &claims)], &mut FsChallenger::new(b"bad")).is_err());
     }
 }

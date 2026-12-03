@@ -78,15 +78,20 @@ def validate_grinding(row):
         require(counters[key] <= row["times"][phase] + 1e-6, "grinding exceeds containing phase")
 
 
-def parse_worker(text, options, peak_rss_kib, backend):
+def parse_worker(text, options, peak_rss_kib, backend, *, direct_f128=False):
     records = [json.loads(line) for line in text.splitlines() if line.strip()]
     require(records and all(isinstance(record, dict) for record in records), "missing or invalid worker records")
     meta = records[0]
     circuit = getattr(options, "circuit", "paired")
     require(circuit in ("paired", "near-full"), "unknown binary circuit layout")
+    protocol = getattr(options, "mikros_protocol", "plonk")
+    normalized = protocol == "normalized-r1cs"
+    require(protocol == "plonk" or (normalized and circuit == "near-full"),
+            "invalid binary circuit protocol")
     domain = 1 << options.log_n
     gates = domain - 257 if circuit == "near-full" else domain
-    expected = {"type": "metadata", "system": "mikros", "mode": "single", "arithmetization": "PLONK",
+    expected = {"type": "metadata", "system": "mikros", "mode": "single",
+                "arithmetization": "normalized R1CS" if normalized else "PLONK",
                 "pcs_backend": backend.name, "value_bits": 1, "log_gates": options.log_n, "instances": 1,
                 "gates_per_instance": gates, "total_gates": gates,
                 "threads": options.threads, "all_core_threads": options.threads, "seed": options.seed,
@@ -97,6 +102,13 @@ def parse_worker(text, options, peak_rss_kib, backend):
     expected.update({key: value for key, value in circuit_fields.items()
                      if key in meta or circuit == "near-full"})
     geometry = packing_geometry(options.log_n, 1)
+    if direct_f128:
+        geometry.update(copy_kappa=1, copy_mode="dense_f128_same_tags")
+    if normalized:
+        public_blocks = 3 * (options.log_n + 2)
+        public_words = (domain // 128) * (1 << (public_blocks - 1).bit_length())
+        geometry["public_words"] = max(1 << 15, public_words)
+        expected.update(mikros_protocol=protocol, r1cs_rows=domain)
     expected.update({key: geometry[key] for key in ("witness_words", "public_words")})
     for key, value in expected.items():
         expect(meta, key, value)
@@ -149,8 +161,13 @@ def parse_worker(text, options, peak_rss_kib, backend):
         require(sum(nonnegative(value, key) for key, value in verifier.items() if key.endswith("_ms"))
                 <= row["verify_ms"] + 1e-6, "verifier phases exceed total")
         expect(timers, "pcs_claims", 2)
-        expect(timers, "witness_claims", 11)
-        expect(timers, "public_claims", 5 + 3 * (options.log_n + 2))
+        if normalized:
+            require(type(timers.get("witness_claims")) is int and timers["witness_claims"] >= 8,
+                    "incomplete normalized witness openings")
+            expect(timers, "public_claims", public_blocks)
+        else:
+            expect(timers, "witness_claims", 11)
+            expect(timers, "public_claims", 5 + 3 * (options.log_n + 2))
         for group in ("witness", "public"):
             key = group + "_pcs_params"
             if key in row:

@@ -41,9 +41,41 @@ pub(super) unsafe fn pack_pair_wide(
     b_out: &mut [MaybeUninit<F128>],
 ) -> [F256Unreduced; 2] {
     assert_eq!(a.len(), weights.len() * ROW_BYTES);
+    // SAFETY: The caller guarantees the same features as the inner kernel.
+    unsafe { pack_pair_wide_inner::<true>(table, table, a, b, weights, a_out, b_out) }
+}
+
+/// Bind two distinct column maps and accumulate their first IP message.
+///
+/// # Safety
+/// Requires AVX-512F/BW, VPCLMULQDQ, PCLMULQDQ, and SSE4.1.
+#[target_feature(enable = "avx512f,avx512bw,vpclmulqdq,pclmulqdq,sse4.1")]
+pub(super) unsafe fn pack_projected_pair_wide(
+    a_table: &BindingTable,
+    b_table: &BindingTable,
+    a: &[u8],
+    b: &[u8],
+    a_out: &mut [MaybeUninit<F128>],
+    b_out: &mut [MaybeUninit<F128>],
+) -> [F256Unreduced; 2] {
+    // SAFETY: The caller guarantees the same features as the inner kernel.
+    unsafe { pack_pair_wide_inner::<false>(a_table, b_table, a, b, &[], a_out, b_out) }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,vpclmulqdq,pclmulqdq,sse4.1")]
+unsafe fn pack_pair_wide_inner<const WEIGHTED: bool>(
+    a_table: &BindingTable,
+    b_table: &BindingTable,
+    a: &[u8],
+    b: &[u8],
+    weights: &[F128],
+    a_out: &mut [MaybeUninit<F128>],
+    b_out: &mut [MaybeUninit<F128>],
+) -> [F256Unreduced; 2] {
+    let rows = a_out.len();
+    assert_eq!(a.len(), rows * ROW_BYTES);
     assert_eq!(b.len(), a.len());
-    assert_eq!(a_out.len(), weights.len());
-    assert_eq!(b_out.len(), weights.len());
+    assert_eq!(b_out.len(), rows);
     // SAFETY: each bulk iteration consumes eight complete rows, reads eight
     // weights, and initializes eight distinct outputs in each slice. Unaligned
     // loads/stores only require F128's usual alignment. All shorter tails use
@@ -51,26 +83,24 @@ pub(super) unsafe fn pack_pair_wide(
     unsafe {
         let mut zero = WideGhashX4::zero();
         let mut infinity = WideGhashX4::zero();
-        let bulk = weights.len() / 8 * 8;
+        let bulk = rows / 8 * 8;
         for offset in (0..bulk).step_by(8) {
             let a_values: [F128; 8] = std::array::from_fn(|i| {
                 let start = (offset + i) * ROW_BYTES;
-                table.fold(&a[start..start + ROW_BYTES])
+                a_table.fold(&a[start..start + ROW_BYTES])
             });
             let b_values: [F128; 8] = std::array::from_fn(|i| {
                 let start = (offset + i) * ROW_BYTES;
-                table.fold(&b[start..start + ROW_BYTES])
+                b_table.fold(&b[start..start + ROW_BYTES])
             });
             let al = f128x4_loadu(a_values.as_ptr());
             let ah = f128x4_loadu(a_values.as_ptr().add(4));
-            let bl = ghash_mul_x4(
-                f128x4_loadu(b_values.as_ptr()),
-                f128x4_loadu(weights.as_ptr().add(offset)),
-            );
-            let bh = ghash_mul_x4(
-                f128x4_loadu(b_values.as_ptr().add(4)),
-                f128x4_loadu(weights.as_ptr().add(offset + 4)),
-            );
+            let mut bl = f128x4_loadu(b_values.as_ptr());
+            let mut bh = f128x4_loadu(b_values.as_ptr().add(4));
+            if WEIGHTED {
+                bl = ghash_mul_x4(bl, f128x4_loadu(weights.as_ptr().add(offset)));
+                bh = ghash_mul_x4(bh, f128x4_loadu(weights.as_ptr().add(offset + 4)));
+            }
             let (a0, a1) = separate_pairs(al, ah);
             let (b0, b1) = separate_pairs(bl, bh);
             zero.mul_acc(a0, b0);
@@ -82,10 +112,13 @@ pub(super) unsafe fn pack_pair_wide(
         }
         let mut sums = [zero.fold(), infinity.fold()];
         let mut previous = None;
-        for row in bulk..weights.len() {
+        for row in bulk..rows {
             let start = row * ROW_BYTES;
-            let a = table.fold(&a[start..start + ROW_BYTES]);
-            let b = table.fold(&b[start..start + ROW_BYTES]) * weights[row];
+            let a = a_table.fold(&a[start..start + ROW_BYTES]);
+            let mut b = b_table.fold(&b[start..start + ROW_BYTES]);
+            if WEIGHTED {
+                b *= weights[row];
+            }
             a_out[row].write(a);
             b_out[row].write(b);
             if let Some((a0, b0)) = previous.take() {

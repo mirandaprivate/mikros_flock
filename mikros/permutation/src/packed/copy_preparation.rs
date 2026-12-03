@@ -5,8 +5,9 @@
 //! rebuilt by `prepare`, which belongs in online prover time.
 
 use super::{
-    CommittedStatement, Domain, Error, Polys, Prepared, PreparedTree, active_parent_nodes, domain,
-    prepare_parent_layer_prefix, prepare_parent_samples_prefix, shape,
+    CommittedStatement, Domain, Error, Polys, Prepared, PreparedTree, active_parent_nodes,
+    aggregate_stream32::{Interpolation, monic_product},
+    domain, prepare_parent_layer_prefix, prepare_parent_samples_prefix, shape,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -248,6 +249,11 @@ impl CopyPreparationPlan {
             leaf_ms: elapsed(leaf_start),
             ..Default::default()
         };
+        let samples_start = Instant::now();
+        let second_interpolation =
+            (use_public_samples && self.kappa == 4 && self.domain.base.base.bits == 32)
+                .then(|| Interpolation::new(&self.domain));
+        timings.samples_ms += elapsed(samples_start);
         let trees = leaves
             .into_iter()
             .enumerate()
@@ -262,18 +268,18 @@ impl CopyPreparationPlan {
                         prepare_parent_layer_prefix(previous, self.kappa, &self.domain, active);
                     timings.layers_ms += elapsed(start);
                     let start = Instant::now();
-                    let sample = match self
+                    let sample = if let Some(first) = self
                         .first_samples
                         .as_ref()
                         .filter(|_| level == 0 && use_public_samples)
                     {
-                        Some(first) => self.first_sample_layer(first, side, &values),
-                        None => prepare_parent_samples_prefix(
-                            previous,
-                            self.kappa,
-                            &self.domain,
-                            active,
-                        ),
+                        self.first_sample_layer(first, side, &values)
+                    } else if let Some(interpolation) =
+                        second_interpolation.as_ref().filter(|_| level == 1)
+                    {
+                        self.second_samples_k32(previous, active, interpolation)
+                    } else {
+                        prepare_parent_samples_prefix(previous, self.kappa, &self.domain, active)
                     };
                     timings.samples_ms += elapsed(start);
                     layers.push(next);
@@ -295,6 +301,56 @@ impl CopyPreparationPlan {
             },
             timings,
         ))
+    }
+
+    /// Interpolate both coefficients for all three supplementary points in one
+    /// pass through each child pair. The leading coefficients stay monic.
+    fn second_samples_k32(
+        &self,
+        previous: &Polys,
+        active: usize,
+        interpolation: &Interpolation,
+    ) -> Polys {
+        debug_assert_eq!((previous.bits, previous.degree, self.kappa), (32, 2, 4));
+        const STRIDE: usize = 4 * std::mem::size_of::<u32>();
+        const SAMPLE_ROW: usize = 3 * STRIDE;
+        let rows = previous.count / 8;
+        let mut bytes = vec![0u8; rows * SAMPLE_ROW];
+        bytes[..active.div_ceil(8) * SAMPLE_ROW]
+            .par_chunks_exact_mut(SAMPLE_ROW)
+            .enumerate()
+            .with_min_len(256)
+            .for_each(|(row, output)| {
+                let interpolate = |coefficient| {
+                    let left = std::array::from_fn(|column| {
+                        previous.coefficient(8 * row + column, coefficient) as u32
+                    });
+                    let right = std::array::from_fn(|column| {
+                        previous.coefficient(8 * row + 4 + column, coefficient) as u32
+                    });
+                    interpolation.pair(&left, &right)
+                };
+                let (left_constant, right_constant) = interpolate(0);
+                let (left_linear, right_linear) = interpolate(1);
+                for (sample, dst) in output.chunks_exact_mut(STRIDE).enumerate() {
+                    let product = monic_product(
+                        [left_constant[sample], left_linear[sample]],
+                        [right_constant[sample], right_linear[sample]],
+                        2,
+                        self.domain.field,
+                    );
+                    for (dst, coefficient) in dst.chunks_exact_mut(4).zip(product) {
+                        dst.copy_from_slice(&coefficient.to_le_bytes());
+                    }
+                }
+            });
+        Polys {
+            count: rows * 3,
+            degree: 4,
+            bits: 32,
+            stride: STRIDE,
+            bytes,
+        }
     }
 
     fn first_sample_layer(&self, first: &FirstSamples, side: usize, values: &[u8]) -> Polys {

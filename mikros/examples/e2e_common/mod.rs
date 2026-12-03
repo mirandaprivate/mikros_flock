@@ -6,9 +6,9 @@
 
 #[allow(dead_code)]
 pub mod batched_boolean;
-pub mod column_boolean;
 #[allow(dead_code)]
 pub mod bit_wiring;
+pub mod column_boolean;
 #[allow(dead_code)]
 pub mod flock_boolean;
 
@@ -76,6 +76,10 @@ impl TreeFixture {
     /// linked to its own compression row; there are no tree parent calls.
     /// These are unpadded compression blocks, not complete SHA-256 hashes.
     pub fn independent_compressions(count: usize) -> Self {
+        Self::independent_compressions_with_csc_cache(count, true)
+    }
+
+    pub fn independent_compressions_with_csc_cache(count: usize, build_csc: bool) -> Self {
         assert!((1..=1 << 19).contains(&count));
         let nu = (count.next_power_of_two().ilog2() as usize).max(7);
         let mut rng = Rng::new(FIXTURE_SEED);
@@ -129,7 +133,9 @@ impl TreeFixture {
         );
         let circuit = Circuit::new(&registry, vec![count], public.len(), wires)
             .expect("independent SHA256 compression wiring must be valid");
-        let _ = r1cs.csc_lincheck_circuit();
+        if build_csc {
+            let _ = r1cs.csc_lincheck_circuit();
+        }
         Self {
             independent: true,
             log_leaves: 0,

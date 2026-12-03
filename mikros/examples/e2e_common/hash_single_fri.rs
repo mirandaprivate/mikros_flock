@@ -48,16 +48,24 @@ pub struct Setup {
     witness_source: pcs::Source,
     public_source: pcs::Source,
     public_data: Option<pcs::Cache>,
-    copy_preprocessing: copy::Preprocessing,
+    copy_preprocessing: Option<copy::Preprocessing>,
 }
 
 impl Setup {
-    pub fn new(f: &HashFixture, prepared: &PreparedWitness) -> Result<Self, String> {
+    pub fn new(
+        f: &HashFixture,
+        prepared: &PreparedWitness,
+        full_width: bool,
+    ) -> Result<Self, String> {
         let (circuit, witness) = fixture::compile(f, prepared)?;
-        Self::from_compiled(circuit, witness)
+        Self::from_compiled(circuit, witness, full_width)
     }
 
-    fn from_compiled(circuit: fixture::Circuit, witness: Vec<F128>) -> Result<Self, String> {
+    fn from_compiled(
+        circuit: fixture::Circuit,
+        witness: Vec<F128>,
+        full_width: bool,
+    ) -> Result<Self, String> {
         circuit.validate_assignment(&witness)?;
         let public = circuit.public();
         let witness_source = pcs::Source::new(witness.len(), 0x5749544e455353)?;
@@ -66,9 +74,12 @@ impl Setup {
         let public_vk = public_source.verifier_key().clone();
         event("offline_public_fri_commitment");
         let (public_commitment, public_data) = public_source.commit(&public)?;
-        let t = Instant::now();
-        let copy_preprocessing = copy::preprocess(&circuit)?;
-        let offline_copy_setup_ms = ms(t);
+        let (copy_preprocessing, offline_copy_setup_ms) = if full_width {
+            (None, 0.0)
+        } else {
+            let t = Instant::now();
+            (Some(copy::preprocess(&circuit)?), ms(t))
+        };
         Ok(Self {
             circuit,
             witness,
@@ -99,16 +110,19 @@ impl Setup {
     }
 
     pub fn metadata(&self) -> Value {
+        let width = (self.circuit.h() + 1).next_power_of_two();
+        let packed = self.copy_preprocessing.is_some();
         json!({
             "arithmetization":"binary PLONK", "pcs_backend":BACKEND_NAME,
             "pcs_profile":pcs::profile(), "log_gates":self.circuit.log_gates,
             "actual_gates":self.circuit.gate_count,"native_constraint_bits":self.circuit.native_bits,
             "padded_gates":self.circuit.n(),"public_io_bits":self.circuit.io.len(),
             "copy_positions":self.circuit.live_len(),"copy_padded_positions":self.circuit.copy_len(),
-            "copy_base_field_bits":(self.circuit.h()+1).next_power_of_two(),
-            "copy_packing_width":128/(self.circuit.h()+1).next_power_of_two(),
+            "copy_base_field_bits":width,
+            "copy_initial_arithmetic_bits":if packed {width} else {128},
+            "copy_packing_width":if packed {128/width} else {1},
             "gate_hadamard_invocations":5,"permutation_proof":true,
-            "copy_argument":"packed permutation",
+            "copy_argument":if packed {"packed permutation"} else {"full-width permutation"},
             "sigma_authentication":"preprocessed public FRI PCS",
             "witness_words":self.witness.len(),"public_table_words":self.public.len(),
             "witness_pcs_params":self.witness_vk.parameter_profile(),
@@ -117,8 +131,12 @@ impl Setup {
             "public_parameter_digest":blake3::Hash::from(self.public_vk.parameter_digest()).to_hex().to_string(),
             "public_commitment_blake3":digest(&self.public_commitment),
             "plonk_statement_blake3":blake3::Hash::from(self.circuit.digest()).to_hex().to_string(),
-            "copy_preprocessing_bytes":self.copy_preprocessing.resident_bytes(),
-            "copy_preparation_scope":"fixed label interpolation offline; current witness/public I/O and coefficient layers online",
+            "copy_preprocessing_bytes":self.copy_preprocessing.as_ref().map_or(0, copy::Preprocessing::resident_bytes),
+            "copy_preparation_scope":if packed {
+                "fixed label interpolation offline; current witness/public I/O and coefficient layers online"
+            } else {
+                "tag input conversion and full-width product tree online"
+            },
             "pcs_data_policy":"consume fixed public cache online; replenish offline before each proof and check commitment unchanged; no online recommit",
             "padding_policy":"shared hash PLONK geometry and native PCS minimum 2^15-word padding retained; actual_gates counts genuine gates",
             "pcs_claims":2,"pcs_complete":true,"zero_knowledge_claim":false
@@ -127,10 +145,10 @@ impl Setup {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct Proof {
+pub struct Proof<W = copy::SingleProof> {
     pub commitment: Commitment,
     pub gate: gates::SingleProof,
-    pub copy: copy::SingleProof,
+    pub copy: W,
     pub gate_nonces: Vec<u64>,
     pub copy_nonces: Vec<u64>,
     pub opening: mikros::packed_opening::Proof,
@@ -138,6 +156,8 @@ pub struct Proof {
     pub witness_pcs: Vec<u8>,
     pub public_pcs: Vec<u8>,
 }
+
+pub type FullProof = Proof<copy::FullProof>;
 
 fn bind(
     kind: HashKind,
@@ -162,6 +182,52 @@ pub fn prove(
     s: &mut Setup,
     owned: Vec<F128>,
 ) -> Result<(Proof, Value, FsChallenger), String> {
+    let kappa = 128 / (s.circuit.h() + 1).next_power_of_two();
+    prove_with_copy(
+        kind,
+        s,
+        owned,
+        Some(kappa),
+        |s, z| {
+            let plan = s.copy_preprocessing.as_ref().ok_or("missing packed copy plan")?;
+            copy::prepare_online(&s.circuit, z, plan)
+        },
+        copy::single_prove,
+    )
+}
+
+pub fn prove_full(
+    kind: HashKind,
+    s: &mut Setup,
+    owned: Vec<F128>,
+) -> Result<(FullProof, Value, FsChallenger), String> {
+    prove_with_copy(
+        kind,
+        s,
+        owned,
+        None,
+        |s, z| copy::prepare_full(&s.circuit, z),
+        copy::prove_full,
+    )
+}
+
+fn copy_grinding(ch: GrindingChallenger, log_rows: usize, kappa: Option<usize>) -> GrindingChallenger {
+    match kappa {
+        Some(kappa) => ch.packed_permutation(log_rows, kappa),
+        None => ch.permutation(log_rows),
+    }
+}
+
+fn prove_with_copy<W: Serialize, T>(
+    kind: HashKind,
+    s: &mut Setup,
+    owned: Vec<F128>,
+    kappa: Option<usize>,
+    prepare: impl FnOnce(&Setup, &[F128]) -> Result<(T, copy::PreparationTimings), String>,
+    prove_copy: impl FnOnce(
+        &fixture::Circuit, &[F128], &[F128], &T, &mut GrindingChallenger,
+    ) -> Result<(W, gates::Claims), String>,
+) -> Result<(Proof<W>, Value, FsChallenger), String> {
     let begin = Instant::now();
     if owned.len() != s.circuit.witness_words() {
         return Err("single FRI witness shape".into());
@@ -193,13 +259,12 @@ pub fn prove(
     let gates_ms = ms(t);
     event("online_copy_prepare");
     let t = Instant::now();
-    let (prepared, preparation) = copy::prepare_online(&s.circuit, &owned, &s.copy_preprocessing)?;
+    let (prepared, preparation) = prepare(s, &owned)?;
     let copy_prepare_ms = ms(t);
     event("online_copy_piop");
     let t = Instant::now();
-    let mut cc = GrindingChallenger::prover(cc)
-        .packed_permutation(s.circuit.h(), 128 / (s.circuit.h() + 1).next_power_of_two());
-    let (copy, cclaims) = copy::single_prove(&s.circuit, &owned, &s.public, &prepared, &mut cc)?;
+    let mut cc = copy_grinding(GrindingChallenger::prover(cc), s.circuit.h(), kappa);
+    let (copy, cclaims) = prove_copy(&s.circuit, &owned, &s.public, &prepared, &mut cc)?;
     let copy_grinding_ms = cc.grinding_ms();
     let copy_initial_grinding_ms = cc.initial_fingerprint_grinding_ms();
     let (cc, copy_nonces) = cc.finish()?;
@@ -290,6 +355,33 @@ pub fn verify_with_timings(
     public_key: &VerifierKey,
     p: &Proof,
 ) -> Result<(FsChallenger, VerificationTimings), String> {
+    let kappa = 128 / (c.h() + 1).next_power_of_two();
+    verify_with_copy(kind, c, public_cm, witness_key, public_key, p, Some(kappa), copy::single_verify)
+}
+
+pub fn verify_full_with_timings(
+    kind: HashKind,
+    c: &fixture::Circuit,
+    public_cm: &Commitment,
+    witness_key: &VerifierKey,
+    public_key: &VerifierKey,
+    p: &FullProof,
+) -> Result<(FsChallenger, VerificationTimings), String> {
+    verify_with_copy(kind, c, public_cm, witness_key, public_key, p, None, copy::verify_full)
+}
+
+fn verify_with_copy<W>(
+    kind: HashKind,
+    c: &fixture::Circuit,
+    public_cm: &Commitment,
+    witness_key: &VerifierKey,
+    public_key: &VerifierKey,
+    p: &Proof<W>,
+    kappa: Option<usize>,
+    verify_copy: impl FnOnce(
+        &fixture::Circuit, usize, usize, &W, &mut GrindingChallenger,
+    ) -> Result<gates::Claims, String>,
+) -> Result<(FsChallenger, VerificationTimings), String> {
     if !(7..=30).contains(&c.log_gates)
         || c.io.len() > c.n()
         || witness_key.words() != c.witness_words()
@@ -311,9 +403,8 @@ pub fn verify_with_timings(
     let (gc, _) = g.finish()?;
     times.gate_ms = ms(t);
     let t = Instant::now();
-    let mut cc = GrindingChallenger::verifier(cc, &p.copy_nonces)
-        .packed_permutation(c.h(), 128 / (c.h() + 1).next_power_of_two());
-    let cclaims = copy::single_verify(c, log_z, log_p, &p.copy, &mut cc)?;
+    let mut cc = copy_grinding(GrindingChallenger::verifier(cc, &p.copy_nonces), c.h(), kappa);
+    let cclaims = verify_copy(c, log_z, log_p, &p.copy, &mut cc)?;
     let (cc, _) = cc.finish()?;
     times.copy_ms = ms(t);
     claims.witness.extend(cclaims.witness);
@@ -346,7 +437,7 @@ pub fn verify_with_timings(
     Ok((parent, times))
 }
 
-pub fn proof_sizes(p: &Proof) -> Result<[u64; 3], bincode::Error> {
+pub fn proof_sizes<W: Serialize>(p: &Proof<W>) -> Result<[u64; 3], bincode::Error> {
     Ok([
         bincode::serialized_size(&(&p.gate, &p.gate_nonces))?,
         // Public-table authentication is grouped with the permutation argument
@@ -357,9 +448,34 @@ pub fn proof_sizes(p: &Proof) -> Result<[u64; 3], bincode::Error> {
 }
 
 pub fn tamper(kind: HashKind, s: &Setup, p: &Proof) -> Result<Vec<String>, String> {
-    let verify = |c: &fixture::Circuit, cm: &Commitment, p: &Proof| {
-        verify_with_timings(kind, c, cm, &s.witness_vk, &s.public_vk, p)
-    };
+    tamper_copy(
+        kind,
+        s,
+        p,
+        |kind, c, cm, p| verify_with_timings(kind, c, cm, &s.witness_vk, &s.public_vk, p),
+        |proof| proof.permutation.roots[0] += F128::ONE,
+    )
+}
+
+pub fn tamper_full(kind: HashKind, s: &Setup, p: &FullProof) -> Result<Vec<String>, String> {
+    tamper_copy(
+        kind,
+        s,
+        p,
+        |kind, c, cm, p| verify_full_with_timings(kind, c, cm, &s.witness_vk, &s.public_vk, p),
+        |proof| proof.permutation.roots[0] += F128::ONE,
+    )
+}
+
+fn tamper_copy<P: Clone>(
+    kind: HashKind,
+    s: &Setup,
+    p: &Proof<copy::SingleProof<P>>,
+    verify: impl Fn(
+        HashKind, &fixture::Circuit, &Commitment, &Proof<copy::SingleProof<P>>,
+    ) -> Result<(FsChallenger, VerificationTimings), String>,
+    tamper_root: impl Fn(&mut copy::SingleProof<P>),
+) -> Result<Vec<String>, String> {
     let mut cases = Vec::new();
     for i in 0..18 {
         let mut bad = p.clone();
@@ -373,7 +489,7 @@ pub fn tamper(kind: HashKind, s: &Setup, p: &Proof) -> Result<Vec<String>, Strin
                 "missing_gate_reduction"
             }
             2 => {
-                bad.copy.permutation.roots[0] += F128::ONE;
+                tamper_root(&mut bad.copy);
                 "permutation_root"
             }
             3 => {
@@ -437,7 +553,7 @@ pub fn tamper(kind: HashKind, s: &Setup, p: &Proof) -> Result<Vec<String>, Strin
                 "trailing_public_fri"
             }
         };
-        if verify(&s.circuit, &s.public_commitment, &bad).is_ok() {
+        if verify(kind, &s.circuit, &s.public_commitment, &bad).is_ok() {
             return Err(format!("single FRI accepted {name}"));
         }
         cases.push(name.into());
@@ -445,7 +561,7 @@ pub fn tamper(kind: HashKind, s: &Setup, p: &Proof) -> Result<Vec<String>, Strin
     for i in (0..s.circuit.io.len()).filter(|&i| i % 128 == 0 || i + 1 == s.circuit.io.len()) {
         let mut c = s.circuit.clone();
         c.io[i] ^= true;
-        if verify(&c, &s.public_commitment, p).is_ok() {
+        if verify(kind, &c, &s.public_commitment, p).is_ok() {
             return Err(format!("single FRI accepted changed public bit {i}"));
         }
         cases.push(format!("public_bit_{i}"));
@@ -455,16 +571,7 @@ pub fn tamper(kind: HashKind, s: &Setup, p: &Proof) -> Result<Vec<String>, Strin
     } else {
         HashKind::Sha256
     };
-    if verify_with_timings(
-        wrong_kind,
-        &s.circuit,
-        &s.public_commitment,
-        &s.witness_vk,
-        &s.public_vk,
-        p,
-    )
-    .is_ok()
-    {
+    if verify(wrong_kind, &s.circuit, &s.public_commitment, p).is_ok() {
         return Err("single FRI accepted wrong hash kind".into());
     }
     cases.push("hash_kind".into());
@@ -473,7 +580,7 @@ pub fn tamper(kind: HashKind, s: &Setup, p: &Proof) -> Result<Vec<String>, Strin
     let mut encoded = bincode::serialize(&s.public_commitment).map_err(|e| e.to_string())?;
     encoded[0] ^= 1;
     let wrong_root: Commitment = bincode::deserialize(&encoded).map_err(|e| e.to_string())?;
-    if verify(&s.circuit, &wrong_root, p).is_ok() {
+    if verify(kind, &s.circuit, &wrong_root, p).is_ok() {
         return Err("single FRI accepted changed public commitment".into());
     }
     cases.push("public_commitment_root".into());
@@ -485,9 +592,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn single_hash_fri_full_width_copy() {
+        let (circuit, witness) = fixture::tiny_fixture();
+        let mut s = Setup::from_compiled(circuit, witness, true).unwrap();
+        let owned = s.witness.clone();
+        let (proof, times, mut prover) = prove_full(HashKind::Sha256, &mut s, owned).unwrap();
+        let encoded = bincode::serialize(&proof).unwrap();
+        let decoded: FullProof = bincode::deserialize(&encoded).unwrap();
+        let (mut verifier, _) = verify_full_with_timings(
+            HashKind::Sha256,
+            &s.circuit,
+            &s.public_commitment,
+            &s.witness_vk,
+            &s.public_vk,
+            &decoded,
+        )
+        .unwrap();
+        assert_eq!(prover.sample_f128(), verifier.sample_f128());
+        assert_eq!(times["pcs_claims"], 2);
+        assert_eq!(
+            proof_sizes(&decoded).unwrap().into_iter().sum::<u64>(),
+            encoded.len() as u64
+        );
+        assert!(tamper_full(HashKind::Sha256, &s, &decoded).unwrap().len() >= 22);
+    }
+
+    #[test]
     fn single_hash_fri_complete_proof_and_tamper_checks() {
         let (circuit, witness) = fixture::tiny_fixture();
-        let mut s = Setup::from_compiled(circuit, witness).unwrap();
+        let mut s = Setup::from_compiled(circuit, witness, false).unwrap();
         let owned = s.witness.clone();
         let (proof, times, mut prover) = prove(HashKind::Sha256, &mut s, owned).unwrap();
         let encoded = bincode::serialize(&proof).unwrap();

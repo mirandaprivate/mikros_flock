@@ -109,6 +109,22 @@ class FriFlockCompareBenchTests(unittest.TestCase):
             self.assertEqual(result[0]["metadata"]["witness_words"], max((4 << log_n) // 128, 1 << 15))
             self.assertEqual(result[1]["metadata"]["witness_words"], max((1 << log_n) // 128, 1 << 15))
 
+    def test_normalized_r1cs_accepts_only_the_requested_protocol_and_geometry(self):
+        log_n = 19
+        args = options("--circuit", "near-full", "--log-n", str(log_n),
+                       "--mikros-protocol", "normalized-r1cs")
+        self.assertIn("normalized-r1cs", args.output.name)
+        rows = records("mikros", "near-full", log_n)
+        with self.assertRaises(ValueError):
+            bench.parse_worker(encode(rows), args, "mikros", 2048)
+        rows[0].update(arithmetization="normalized R1CS", mikros_protocol="normalized-r1cs",
+                       r1cs_rows=1 << log_n, public_words=1 << 18)
+        for row in rows[1:]:
+            row["times"].update(witness_claims=23, public_claims=3 * (log_n + 2))
+        mikros = bench.parse_worker(encode(rows), args, "mikros", 2048)
+        flock = bench.parse_worker(encode(records("flock", "near-full", log_n)), args, "flock", 2048)
+        self.assertEqual(mikros["comparison_statement"], flock["comparison_statement"])
+
     def test_near_full_rejects_wrong_layout_inputs_domains_gate_count_and_pcs_capacity(self):
         args = options("--circuit", "near-full", "--log-n", "30")
         for system in bench.SYSTEMS:
@@ -277,6 +293,41 @@ class FriFlockCompareBenchTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         bench.run(args)
                 self.assertEqual(output.read_text(), "previous validated result")
+
+    def test_paper_bench_measures_both_copy_modes_without_grinding(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            worker = root / "worker"
+            worker.write_text("synthetic executable")
+            output = root / "compare.log"
+            args = options("--worker-bin", str(worker), "--time-bin", str(worker),
+                           "--output", str(output), "--experiment", bench.PAPER_EXPERIMENT)
+            calls = []
+
+            def fake_worker(command, **kwargs):
+                mode = command[command.index("--system") + 1]
+                calls.append(mode)
+                rows = records("flock" if mode == "flock" else "mikros")
+                if mode != "flock":
+                    rows[0]["copy_grinding_enabled"] = False
+                    for row in rows[1:]:
+                        row["copy_nonce_count"] = 0
+                        row["piop_grinding_ms"] = dict.fromkeys(bench.fri.GRINDING_PHASES, 0.0)
+                if mode == bench.DIRECT_WORKER:
+                    rows[0].update(copy_mode="dense_f128_same_tags", copy_kappa=1)
+                kwargs["stdout"].write(encode(rows))
+                Path(command[3]).write_text("Maximum resident set size (kbytes): 2048\nExit status: 0\n")
+                return 0
+
+            with patch.object(bench.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="GNU time")), \
+                 patch.object(bench.os, "sched_getaffinity", return_value={2, 4, 6, 8}, create=True), \
+                 patch.object(bench, "run_streamed", side_effect=fake_worker), patch("builtins.print"):
+                doc = bench.run(args)
+            self.assertEqual(calls, ["mikros", "flock", bench.DIRECT_WORKER])
+            self.assertEqual(doc["direct_f128"]["comparison_statement"], doc["reports"][0]["comparison_statement"])
+            markdown = output.with_suffix(".md").read_text(encoding="utf-8")
+            self.assertIn("Total online permutation prover time without PCS", markdown)
+            self.assertIn("with permutation grinding disabled", markdown)
 
     def test_near_full_worker_arguments_and_report_use_actual_gate_count(self):
         with tempfile.TemporaryDirectory() as directory:

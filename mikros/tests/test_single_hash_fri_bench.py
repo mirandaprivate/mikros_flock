@@ -47,13 +47,13 @@ def records(system="mikros", hash_name="sha256"):
 class SingleHashFriBenchTests(unittest.TestCase):
     def test_worker_environment_clears_inherited_fri_diagnostics(self):
         inherited = {"ADDITIVE_FRI_PROFILE_STAGES": "1", "ADDITIVE_FRI_TEST_OVERRIDE": "enabled",
-                     "FLOCK_NO_GRIND": "1", "MIKROS_PERMUTATION_PROFILE": "1", "RAYON_NUM_THREADS": "2",
+                     "FLOCK_NO_GRIND": "1", "MIKROS_TEST_OVERRIDE": "1", "RAYON_NUM_THREADS": "2",
                      "PATH": "/test/bin", "HOME": "/test/home"}
         with mock.patch.dict(bench.os.environ, inherited, clear=True):
             env = bench.environment(64)
         self.assertFalse(any(key.startswith("ADDITIVE_FRI_") for key in env))
         self.assertNotIn("FLOCK_NO_GRIND", env)
-        self.assertNotIn("MIKROS_PERMUTATION_PROFILE", env)
+        self.assertNotIn("MIKROS_TEST_OVERRIDE", env)
         self.assertEqual((env["RAYON_NUM_THREADS"], env["FLOCK_VERIFY_THREADS"]), ("64", "64"))
         self.assertEqual((env["FLOCK_PCS_PACKED_DIRECT"], env["FLOCK_WP_UNINIT"]), ("1", "1"))
         self.assertEqual((env["PATH"], env["HOME"]), ("/test/bin", "/test/home"))

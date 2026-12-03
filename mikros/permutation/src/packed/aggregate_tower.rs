@@ -5,7 +5,7 @@
 //! Four unreduced 32x32 products per row are accumulated independently, then
 //! reduced and composed back into the unchanged GHASH field at block end.
 
-use crate::field::{FastField, from_raw, raw};
+use crate::field::{FastField, carryless, from_raw, raw};
 use flock_field::F128;
 use std::sync::OnceLock;
 
@@ -13,6 +13,7 @@ struct Tower {
     field: &'static FastField,
     powers: [F128; 4],
     decode: Box<[[u128; 256]]>,
+    x64: u32,
 }
 
 impl Tower {
@@ -36,10 +37,12 @@ impl Tower {
                             decode[byte][value & (value - 1)] ^ inverse[8 * byte + bit];
                     }
                 }
+                let x32 = u128::from(field.reduce_product32(1u64 << 32));
                 return Some(Self {
                     field,
                     powers,
                     decode,
+                    x64: field.multiply(x32, x32) as u32,
                 });
             }
         }
@@ -69,7 +72,7 @@ impl Tower {
     }
 }
 
-fn invert_binary_basis(columns: &[u128; 128]) -> Option<[u128; 128]> {
+pub(super) fn invert_binary_basis(columns: &[u128; 128]) -> Option<[u128; 128]> {
     let mut rows = [0u128; 128];
     let mut inverse_rows = [0u128; 128];
     for row in 0..128 {
@@ -120,6 +123,46 @@ pub(super) struct Weights {
     len: usize,
 }
 
+impl Weights {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    pub(super) fn four_row_pairs(&self) -> impl ExactSizeIterator<Item = &[[u64; 8]; 2]> {
+        self.full.iter().map(|weights| &weights.pairs)
+    }
+
+    #[inline]
+    pub(super) fn coordinates(&self, row: usize) -> [u32; 4] {
+        let group = row / 4;
+        if let Some(weights) = self.full.get(group) {
+            let slot = 2 * (row % 4);
+            [
+                weights.pairs[0][slot] as u32,
+                weights.pairs[0][slot + 1] as u32,
+                weights.pairs[1][slot] as u32,
+                weights.pairs[1][slot + 1] as u32,
+            ]
+        } else {
+            self.tail[row - 4 * self.full.len()]
+        }
+    }
+
+    /// Reduce the unreduced coordinate products of a whole block, then
+    /// recompose them in GHASH. For a product x of three 32-bit polynomials,
+    /// its low and high words contribute x(lo) + X^64 * x(hi).
+    pub(super) fn compose_wide(&self, products: [u128; 4]) -> F128 {
+        let field = self.tower.field;
+        self.tower.compose(products.map(|product| {
+            let lo = field.reduce_product32(product as u64);
+            let hi = field.reduce_product32((product >> 64) as u64);
+            lo ^ field.multiply(u128::from(hi), u128::from(self.tower.x64)) as u32
+        }))
+    }
+}
+
 /// Online conversion. Call once per equality low table, then share immutably
 /// across all high blocks using that table. No challenge-dependent global cache.
 pub(super) fn prepare(weights: &[F128]) -> Option<Weights> {
@@ -154,13 +197,79 @@ fn coefficient(bytes: &[u8], coefficients_per_row: usize, row: usize, column: us
 }
 
 #[inline]
-fn polynomial_product(a: u32, mut b: u32) -> u64 {
-    let mut product = 0;
-    while b != 0 {
-        product ^= (a as u64) << b.trailing_zeros();
-        b &= b - 1;
+fn polynomial_product(a: u32, b: u32) -> u64 {
+    // The 32x32 unreduced result fits in one u64. Reuse the base-field
+    // carryless operation, which also has a portable fallback.
+    carryless(u64::from(a), u64::from(b)) as u64
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "pclmulqdq",
+    not(all(
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq",
+        target_feature = "sse4.1"
+    ))
+))]
+mod pclmul {
+    use super::FourWeights;
+    use std::arch::x86_64::*;
+
+    /// Scan one or two coefficient columns at a time. Each channel holds
+    /// four running products in two registers until the end of the block.
+    fn columns<const WIDTH: usize, const CHANNELS: usize>(
+        rows: &[[[[u8; 4]; WIDTH]; 4]],
+        first: usize,
+        weights: &[FourWeights],
+    ) -> [[u64; 4]; CHANNELS] {
+        debug_assert!(first + CHANNELS <= WIDTH && rows.len() == weights.len());
+        // SAFETY: The build enables PCLMULQDQ, and the two weight loads read
+        // exactly two words from each of the four rows in a FourWeights.
+        unsafe {
+            let zero = _mm_setzero_si128();
+            let mut sums = [[zero; 2]; CHANNELS];
+            for (rows, weights) in rows.iter().zip(weights) {
+                for (row, values) in rows.iter().enumerate() {
+                    let weights01 = _mm_loadu_si128(weights.pairs[0].as_ptr().add(2 * row).cast());
+                    let weights23 = _mm_loadu_si128(weights.pairs[1].as_ptr().add(2 * row).cast());
+                    for (channel, [sum01, sum23]) in sums.iter_mut().enumerate() {
+                        let a =
+                            _mm_cvtsi64_si128(u32::from_le_bytes(values[first + channel]) as i64);
+                        let products01 = _mm_unpacklo_epi64(
+                            _mm_clmulepi64_si128::<0x00>(a, weights01),
+                            _mm_clmulepi64_si128::<0x10>(a, weights01),
+                        );
+                        let products23 = _mm_unpacklo_epi64(
+                            _mm_clmulepi64_si128::<0x00>(a, weights23),
+                            _mm_clmulepi64_si128::<0x10>(a, weights23),
+                        );
+                        *sum01 = _mm_xor_si128(*sum01, products01);
+                        *sum23 = _mm_xor_si128(*sum23, products23);
+                    }
+                }
+            }
+            // The two registers are adjacent pairs of unreduced u64s.
+            sums.map(|sum| std::mem::transmute::<[__m128i; 2], [u64; 4]>(sum))
+        }
     }
-    product
+
+    pub(super) fn aggregate<const WIDTH: usize>(
+        bytes: &[u8],
+        weights: &[FourWeights],
+        out: &mut [[u64; 4]],
+    ) {
+        let (values, _) = bytes.as_chunks::<4>();
+        let (rows, _) = values.as_chunks::<WIDTH>();
+        let (rows, _) = rows.as_chunks::<4>();
+        for first in (0..WIDTH / 2 * 2).step_by(2) {
+            out[first..first + 2].copy_from_slice(&columns::<WIDTH, 2>(rows, first, weights));
+        }
+        if WIDTH % 2 != 0 {
+            out[WIDTH - 1] = columns::<WIDTH, 1>(rows, WIDTH - 1, weights)[0];
+        }
+    }
 }
 
 /// Aggregate one exact high block of row-major, little-endian K32 coefficients.
@@ -187,15 +296,32 @@ pub(super) fn block(bytes: &[u8], coefficients_per_row: usize, weights: &Weights
         target_feature = "vpclmulqdq",
         target_feature = "sse4.1"
     )))]
-    for (group, weight) in weights.full.iter().enumerate() {
-        for row in 0..4 {
-            for (column, sum) in products.iter_mut().enumerate() {
-                let a = coefficient(bytes, coefficients_per_row, group * 4 + row, column);
-                for coordinate in 0..4 {
-                    *sum.get_mut(coordinate).unwrap() ^= polynomial_product(
-                        a,
-                        weight.pairs[coordinate / 2][2 * row + coordinate % 2] as u32,
-                    );
+    {
+        #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
+        let specialized: Option<fn(&[u8], &[FourWeights], &mut [[u64; 4]])> =
+            match coefficients_per_row {
+                3 => Some(pclmul::aggregate::<3>),
+                8 => Some(pclmul::aggregate::<8>),
+                9 => Some(pclmul::aggregate::<9>),
+                16 => Some(pclmul::aggregate::<16>),
+                _ => None,
+            };
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "pclmulqdq")))]
+        let specialized: Option<fn(&[u8], &[FourWeights], &mut [[u64; 4]])> = None;
+        if let Some(aggregate) = specialized {
+            aggregate(bytes, &weights.full, &mut products);
+        } else {
+            for (group, weight) in weights.full.iter().enumerate() {
+                for row in 0..4 {
+                    for (column, sum) in products.iter_mut().enumerate() {
+                        let a = coefficient(bytes, coefficients_per_row, group * 4 + row, column);
+                        for coordinate in 0..4 {
+                            *sum.get_mut(coordinate).unwrap() ^= polynomial_product(
+                                a,
+                                weight.pairs[coordinate / 2][2 * row + coordinate % 2] as u32,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -363,6 +489,27 @@ mod tests {
     }
 
     #[test]
+    fn tower32_wide_products_reduce_after_a_complete_dot() {
+        let field = FastField::for_width(32).unwrap();
+        let mut state = 0x75a4_aed6_57d2_1b6c_0123_e4b9_c9fa_125du128;
+        let original: Vec<_> = (0..19).map(|_| from_raw(next(&mut state))).collect();
+        let weights = prepare(&original).unwrap();
+        let mut products = [0u128; 4];
+        let mut expected = F128::ZERO;
+        for (row, &weight) in original.iter().enumerate() {
+            let a = next(&mut state) as u32;
+            let b = next(&mut state) as u32;
+            let ab = polynomial_product(a, b);
+            for (sum, coordinate) in products.iter_mut().zip(weights.coordinates(row)) {
+                *sum ^= carryless(ab, u64::from(coordinate));
+            }
+            expected += field.embed(u128::from(a)) * field.embed(u128::from(b)) * weight;
+        }
+        assert!(products.iter().any(|p| p >> 64 != 0));
+        assert_eq!(weights.compose_wide(products), expected);
+    }
+
+    #[test]
     fn tower32_blocks_preserve_distinct_rows_coefficients_and_all_tail_lengths() {
         let field = FastField::for_width(32).unwrap();
         let mut state = 0xaba7_cd33_281e_990c_1453_2945_000a_770du128;
@@ -375,7 +522,7 @@ mod tests {
                 })
                 .collect();
             let weights = prepare(&original).unwrap();
-            for width in [1usize, 3, 4, 6, 8, 12, 16] {
+            for width in [1usize, 3, 4, 6, 8, 9, 12, 16] {
                 // Offset by one byte to exercise input reads without alignment.
                 let mut bytes = vec![0xa5u8; 1 + rows * width * 4];
                 for chunk in bytes[1..].chunks_mut(4) {

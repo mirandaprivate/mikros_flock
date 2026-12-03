@@ -10,6 +10,8 @@ pub(crate) mod hash_fixture;
 pub(crate) mod hash_mikros;
 #[path = "e2e_common/hash_multiple_fri.rs"]
 pub(crate) mod hash_multiple_fri;
+#[path = "e2e_common/hash_multiple_sparse_fri.rs"]
+mod hash_multiple_sparse_fri;
 #[path = "e2e_common/hash_single_fri.rs"]
 pub(crate) mod hash_single_fri;
 #[path = "e2e_common/hash_single_plonk.rs"]
@@ -27,6 +29,7 @@ use flock_core::{
 use flock_field::F128;
 use flock_prover::prover::{UnionSlotProverInput, prove_fast_ligerito_union_circuit_with_skip};
 use hash_fixture::{HashFixture, HashKind};
+use mikros::multiple_image::public_csc::PackedPublicCsc;
 use serde_json::json;
 use std::{
     env,
@@ -46,6 +49,8 @@ struct Options {
     tamper: bool,
     wiring: String,
     pcs: String,
+    lookup: bool,
+    full_width_copy: bool,
 }
 fn options(args: Vec<String>) -> Result<Options, String> {
     let mut o = Options {
@@ -59,6 +64,8 @@ fn options(args: Vec<String>) -> Result<Options, String> {
         tamper: false,
         wiring: "packed".into(),
         pcs: "native".into(),
+        lookup: false,
+        full_width_copy: false,
     };
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
@@ -68,7 +75,7 @@ fn options(args: Vec<String>) -> Result<Options, String> {
         }
         if flag == "--help" {
             println!(
-                "--hash sha256|keccak|blake3 --system mikros|flock --instances 1|256 --skip 7 --threads N --reps N --warmups N --wiring packed|public --pcs native|fri --tamper"
+                "--hash sha256|keccak|blake3 --system mikros|flock --instances 1|256 --skip 7 --threads N --reps N --warmups N --wiring packed|public --pcs native|fri --matrix public|lookup --copy packed|full-width --tamper"
             );
             std::process::exit(0);
         }
@@ -85,6 +92,20 @@ fn options(args: Vec<String>) -> Result<Options, String> {
             "--warmups" => o.warmups = v.parse().map_err(|_| "invalid warmups")?,
             "--wiring" => o.wiring = v,
             "--pcs" => o.pcs = v,
+            "--copy" => {
+                o.full_width_copy = match v.as_str() {
+                    "packed" => false,
+                    "full-width" => true,
+                    _ => return Err("copy mode must be packed or full-width".into()),
+                };
+            }
+            "--matrix" => {
+                o.lookup = match v.as_str() {
+                    "public" => false,
+                    "lookup" => true,
+                    _ => return Err("matrix mode must be public or lookup".into()),
+                };
+            }
             _ => return Err(format!("unknown argument {flag}")),
         }
     }
@@ -101,6 +122,12 @@ fn options(args: Vec<String>) -> Result<Options, String> {
         return Err(
             "requires 1 or 256 instances, skip7, positive threads/reps, and mikros|flock".into(),
         );
+    }
+    if o.lookup && (o.pcs != "fri" || o.system != "mikros" || o.instances != 256) {
+        return Err("matrix lookup requires Mikros FRI with 256 instances".into());
+    }
+    if o.full_width_copy && (o.pcs != "fri" || o.instances != 1) {
+        return Err("full-width copy requires single-instance Mikros FRI".into());
     }
     Ok(o)
 }
@@ -367,11 +394,37 @@ pub(crate) fn run_with_args(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
+    // Cache the compact public matrices once per benchmark process.
+    let use_csc_subsets = !o.lookup
+        && o.system == "mikros"
+        && o.instances == 256
+        && o.kind != HashKind::Keccak
+        && env::var_os("MIKROS_PUBLIC_CSC_SUBSETS").is_none_or(|value| value != "0");
     let t = Instant::now();
-    let f = HashFixture::new(o.kind, o.instances);
+    let f = HashFixture::with_csc_cache(o.kind, o.instances, !use_csc_subsets && !o.lookup);
     let view = f.verifier();
-    let matrix = f.lincheck_circuit();
     let offline_fixture_ms = ms(t);
+    let t = Instant::now();
+    let packed_csc =
+        use_csc_subsets.then(|| PackedPublicCsc::new(&f.r1cs.a_0, &f.r1cs.b_0, f.r1cs.const_pin));
+    let offline_matrix_subset_ms = packed_csc.as_ref().map_or(0.0, |_| ms(t));
+    let matrix: Option<&dyn LincheckCircuit> = (!o.lookup).then(|| match &packed_csc {
+        Some(circuit) => circuit as &dyn LincheckCircuit,
+        None => f.lincheck_circuit(),
+    });
+    let expanded_keccak = if o.lookup && o.kind == HashKind::Keccak {
+        eprintln!("stage=offline_materialize_keccak_sparse_matrices");
+        Some(flock_prover::r1cs_hashes::keccak::build_sparse_matrices()?)
+    } else {
+        None
+    };
+    let ab = match &expanded_keccak {
+        Some((a, b)) => [a, b],
+        None => [&f.r1cs.a_0, &f.r1cs.b_0],
+    };
+    let offline_matrix_materialization_ms = expanded_keccak.as_ref().map_or(0.0, |_| ms(t));
+    let matrix_nnz = (o.kind != HashKind::Keccak || o.lookup)
+        .then(|| ab.map(|m| m.rows.iter().map(Vec::len).sum::<usize>()));
     let t = Instant::now();
     let prepared: PreparedWitness = f.prepare_witness();
     let offline_witness_ms = ms(t);
@@ -404,14 +457,23 @@ pub(crate) fn run_with_args(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     };
     let mut single_fri = if o.pcs == "fri" && o.instances == 1 {
         let t = Instant::now();
-        let setup = hash_single_fri::Setup::new(&f, &prepared)?;
+        let setup = hash_single_fri::Setup::new(&f, &prepared, o.full_width_copy)?;
         public_setup_ms = ms(t);
         Some(setup)
     } else {
         None
     };
     let mut offline_fri_setup_ms = 0.0;
-    let multiple_fri = if o.pcs == "fri" && o.instances == 256 {
+    let mut sparse_fri = if o.lookup {
+        eprintln!("stage=offline_sparse_fri_matrix_preprocessing");
+        let t = Instant::now();
+        let setup = hash_multiple_sparse_fri::Setup::new(&view, ab)?;
+        offline_fri_setup_ms = ms(t);
+        Some(setup)
+    } else {
+        None
+    };
+    let multiple_fri = if o.pcs == "fri" && o.instances == 256 && !o.lookup {
         let t = Instant::now();
         let setup = hash_multiple_fri::Setup::new(transposed.as_ref().unwrap().z.len())?;
         offline_fri_setup_ms = ms(t);
@@ -446,7 +508,8 @@ pub(crate) fn run_with_args(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         json!({"record":"metadata","schema_version":1,"hash":o.kind.as_str(),"system":o.system,
             "instances":o.instances,"unit":o.kind.unit(),"input_bits":o.kind.input_bits(),"output_bits":o.kind.output_bits(),
             "threads":rayon::current_num_threads(),"all_core_threads":flock_parallel::all_core_pool().current_num_threads(),
-            "verifier_threads":if verifier_pool.is_some() || o.threads==1 {Some(1)}else{None},
+            "verifier_threads":if o.system=="flock" {Some(flock_core::verifier::verifier_threads())}
+                else if verifier_pool.is_some() || o.threads==1 {Some(1)}else{None},
             "reps":o.reps,"warmups":o.warmups,"baseline_skip":o.skip,"univariate_skip":o.skip,"mikros_kappa":128,
             "instance_groups":if o.instances==256 {Some(2)} else {None},
             "instance_mode":if o.instances==1 {"single"}else{"multiple"},
@@ -456,10 +519,16 @@ pub(crate) fn run_with_args(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             "live_constraint_bits":o.instances*f.r1cs.useful_bits,
             "padding_policy":if is_single_plonk{"one PLONK hash execution; selectors zero on padded gates, padding wires anchored by copy permutation; shared fixture retains native PCS minimum domain zero padding"}else{"one active row per requested call; inactive native PCS capacity is zero-filled"},
             "r1cs_k_log":f.r1cs.k_log,"r1cs_c_identity":f.r1cs.c0_is_identity(),
-            "native_k_skip":f.r1cs.k_skip,"matrix_authentication":if is_single_plonk{if o.wiring=="public" {"public sparse sigma MLE evaluated by verifier; selectors authenticated by preprocessed PCS"}else{"PLONK selectors and sigma digit tables authenticated by preprocessed public PCS commitment"}}else{f.matrix_authentication()},
-            "matrix_representation":if o.kind==HashKind::Keccak{"native_compact_walker"}else{"public_csc"},
+            "native_k_skip":f.r1cs.k_skip,"matrix_authentication":if o.lookup {"committed Spartan-style sparse lookup for A/B; C=I"}else if is_single_plonk{if o.wiring=="public" {"public sparse sigma MLE evaluated by verifier; selectors authenticated by preprocessed PCS"}else{"PLONK selectors and sigma digit tables authenticated by preprocessed public PCS commitment"}}else{f.matrix_authentication()},
+            "matrix_representation":if o.lookup{"preprocessed_binary_coo"}else if o.kind==HashKind::Keccak{"native_compact_walker"}else{"public_csc"},
+            "matrix_nnz":matrix_nnz,
+            "matrix_subset_terms":packed_csc.as_ref().map(PackedPublicCsc::subset_terms),
+            "matrix_subset_index_bits":packed_csc.as_ref().map(|_| u16::BITS),
             "program_id":program_id,
-            "matrix_digest_scope":if o.kind==HashKind::Keccak{"R1CS descriptor only: A/B semantics are the trusted native Keccak walker bound by hash kind/program; full source SHA256 in experiment manifest"}else{"explicit public A/B/C matrices and native R1CS descriptor"},
+            "matrix_digest_scope":if o.kind==HashKind::Keccak {
+                if o.lookup {"R1CS descriptor; A/B expansion bound separately by the trusted lookup verification key"}
+                else {"R1CS descriptor only: A/B semantics are the trusted native Keccak walker bound by hash kind/program; full source SHA256 in experiment manifest"}
+            } else {"explicit public A/B/C matrices and native R1CS descriptor"},
             "pcs_backend":if o.pcs=="fri"{"Additive FRI F128 equality"}else{"native Ligerito Fast"},
             "pcs_params":if o.pcs=="native"{Some(&params)}else{None},
             "pcs_queries":if o.pcs=="native"{Some(cfg.queries)}else{None},
@@ -471,15 +540,17 @@ pub(crate) fn run_with_args(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             "public_digest_blake3":digest(&f.public),
             "r1cs_digest_blake3":hex(&f.r1cs.statement_digest()),"prepared_witness_blake3":prepared_digest,
             "offline_fixture_ms":offline_fixture_ms,"offline_witness_ms":offline_witness_ms,
+            "offline_matrix_subset_ms":offline_matrix_subset_ms,
+            "offline_matrix_materialization_ms":offline_matrix_materialization_ms,
             "offline_transpose_ms":transpose_ms,"offline_public_setup_ms":public_setup_ms,
             "offline_fri_setup_ms":offline_fri_setup_ms,
             "offline_copy_setup_ms":single_plonk.as_ref().map_or_else(||single_fri.as_ref().map_or(0.0,|s|s.offline_copy_setup_ms),|s|s.offline_copy_setup_ms),
             "public_word_columns":f.io_word_columns,"public_words":f.public.len(),
             "public_io_blocks":io.as_ref().map(|io|io.blocks.iter().map(|b|json!({"first_bit":b.first_bit,"log_bits":b.log_bits})).collect::<Vec<_>>()),
             "single_plonk":single_plonk.as_ref().map(|s|s.metadata()).or_else(||single_fri.as_ref().map(|s|s.metadata())),
-            "multiple_r1cs":multiple_fri.as_ref().map(|s|s.metadata()),
-            "arithmetization":if is_single_plonk{"binary PLONK"}else if multiple_fri.is_some(){"binary packed R1CS"}else{"native R1CS"},
-            "permutation_proof":if is_single_plonk{if o.wiring=="public" {"Mikros public sparse wiring inner product"}else{"Mikros packed intermediate-field permutation"}}else if o.system=="flock"{"native FLOCK Product-GKR"}else{"public word cover"},
+            "multiple_r1cs":multiple_fri.as_ref().map(|s|s.metadata()).or_else(||sparse_fri.as_ref().map(|s|s.metadata())),
+            "arithmetization":if is_single_plonk{"binary PLONK"}else if multiple_fri.is_some() || sparse_fri.is_some(){"binary packed R1CS"}else{"native R1CS"},
+            "permutation_proof":if is_single_plonk{if o.wiring=="public" {"Mikros public sparse wiring inner product"}else if o.full_width_copy {"Mikros full-width F128 permutation"}else{"Mikros packed intermediate-field permutation"}}else if o.system=="flock"{"native FLOCK Product-GKR"}else{"public word cover"},
             "timing_scope":"prepared input clone excluded; online conversion, commitment, reduction, configured grinding, public I/O/wiring and selected PCS included; outer serialization/deserialization excluded; verifier separate",
             "ram_scope":"external GNU time peak RSS of whole process including offline setup, warmup, prover and verifier",
             "proof_encoding":if o.system=="mikros"{"bincode full Mikros proof including commitment and PCS"}else{"bincode (Commitment, R1csProofCircuitMerged)"}
@@ -500,8 +571,42 @@ pub(crate) fn run_with_args(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             o.instances
         );
         let (encoded, cm_digest, prover_ms, verify_ms, timings, cases) = if let Some(s) =
-            &multiple_fri
+            &mut sparse_fri
         {
+            let w = transposed.as_ref().unwrap();
+            let io = io.as_ref().unwrap();
+            let refresh = Instant::now();
+            s.refresh_static_caches()?;
+            let refresh_ms = ms(refresh);
+            let t = Instant::now();
+            let (proof, mut timings, mut pch) =
+                hash_multiple_sparse_fri::prove(o.kind, &view, ab, w, io, s)?;
+            let prover_ms = ms(t);
+            timings["offline_static_cache_refresh_ms"] = json!(refresh_ms);
+            let t = Instant::now();
+            let mut vch = verifier_pool
+                .as_ref()
+                .unwrap()
+                .install(|| hash_multiple_sparse_fri::verify(o.kind, &view, io, &s.vk, &proof))?;
+            let verify_ms = ms(t);
+            if pch.sample_f128() != vch.sample_f128() {
+                return Err("multiple sparse FRI FS mismatch".into());
+            }
+            let cases = if o.tamper && iteration == 0 {
+                hash_multiple_sparse_fri::tamper(o.kind, &view, io, &s.vk, &proof)?
+            } else {
+                Vec::new()
+            };
+            (
+                bincode::serialize(&proof)?,
+                digest(&proof.commitment),
+                prover_ms,
+                verify_ms,
+                timings,
+                cases,
+            )
+        } else if let Some(s) = &multiple_fri {
+            let matrix = matrix.expect("public matrix mode");
             let w = transposed.as_ref().unwrap();
             let io = io.as_ref().unwrap();
             let owned = w.z.clone();
@@ -584,6 +689,7 @@ pub(crate) fn run_with_args(args: Vec<String>) -> Result<(), Box<dyn Error>> {
                 cases,
             )
         } else if let Some(w) = &transposed {
+            let matrix = matrix.expect("public matrix mode");
             let registry = carrier.as_ref().unwrap();
             let io = io.as_ref().unwrap();
             let owned = w.z.clone();
@@ -652,62 +758,83 @@ pub(crate) fn run_with_args(args: Vec<String>) -> Result<(), Box<dyn Error>> {
                 cases,
             )
         } else if let Some(s) = &mut single_fri {
-            // Only fixed public commitment preprocessing is replenished offline.
-            s.prepare_public_cache()?;
-            let owned = s.witness.clone();
-            let t = Instant::now();
-            let (proof, mut timings, mut pch) = hash_single_fri::prove(o.kind, s, owned)?;
-            let prover_ms = ms(t);
-            let t = Instant::now();
-            let (mut vch, verification) = verifier_pool.as_ref().unwrap().install(|| {
-                hash_single_fri::verify_with_timings(
-                    o.kind,
-                    &s.circuit,
-                    &s.public_commitment,
-                    &s.witness_vk,
-                    &s.public_vk,
-                    &proof,
+            macro_rules! sample_single_fri {
+                ($prove:path, $verify:path, $tamper:path) => {{
+                    // Only fixed public commitment preprocessing is replenished offline.
+                    s.prepare_public_cache()?;
+                    let owned = s.witness.clone();
+                    let t = Instant::now();
+                    let (proof, mut timings, mut pch) = $prove(o.kind, s, owned)?;
+                    let prover_ms = ms(t);
+                    let t = Instant::now();
+                    let (mut vch, verification) = verifier_pool.as_ref().unwrap().install(|| {
+                        $verify(
+                            o.kind,
+                            &s.circuit,
+                            &s.public_commitment,
+                            &s.witness_vk,
+                            &s.public_vk,
+                            &proof,
+                        )
+                    })?;
+                    let verify_ms = ms(t);
+                    if pch.sample_f128() != vch.sample_f128() {
+                        return Err("single Mikros FRI FS mismatch".into());
+                    }
+                    let cases = if o.tamper && iteration == 0 {
+                        $tamper(o.kind, s, &proof)?
+                    } else {
+                        Vec::new()
+                    };
+                    let t = Instant::now();
+                    let encoded = bincode::serialize(&proof)?;
+                    timings["serialization_ms"] = json!(ms(t));
+                    let [gate_bytes, copy_bytes, shared_bytes] = hash_single_fri::proof_sizes(&proof)?;
+                    if gate_bytes + copy_bytes + shared_bytes != encoded.len() as u64 {
+                        return Err("single FRI proof component sizes do not sum to full proof".into());
+                    }
+                    let gate_prover_ms = timings["gates_ms"].as_f64().unwrap();
+                    let copy_prover_ms = timings["copy_prepare_ms"].as_f64().unwrap()
+                        + timings["copy_ms"].as_f64().unwrap()
+                        + timings["public_pcs_open_ms"].as_f64().unwrap();
+                    let copy_verify_ms = verification.copy_ms + verification.public_pcs_ms;
+                    let shared_prover_ms = prover_ms - gate_prover_ms - copy_prover_ms;
+                    let shared_verifier_ms = verify_ms - verification.gate_ms - copy_verify_ms;
+                    if shared_prover_ms < 0.0 || shared_verifier_ms < 0.0 {
+                        return Err("single FRI constraint timers exceed E2E".into());
+                    }
+                    timings["constraint_breakdown"] = json!({
+                        "gate":{"prover_ms":gate_prover_ms,"verifier_ms":verification.gate_ms,"proof_bytes":gate_bytes},
+                        "copy":{"prover_ms":copy_prover_ms,"verifier_ms":copy_verify_ms,"proof_bytes":copy_bytes},
+                        "shared":{"prover_ms":shared_prover_ms,"verifier_ms":shared_verifier_ms,"proof_bytes":shared_bytes}
+                    });
+                    timings["copy_verify_ms"] = json!(verification.copy_ms);
+                    timings["copy_piop_bytes"] = json!(
+                        bincode::serialized_size(&(&proof.copy, &proof.copy_nonces))?
+                    );
+                    (
+                        encoded,
+                        digest(&proof.commitment),
+                        prover_ms,
+                        verify_ms,
+                        timings,
+                        cases,
+                    )
+                }};
+            }
+            if o.full_width_copy {
+                sample_single_fri!(
+                    hash_single_fri::prove_full,
+                    hash_single_fri::verify_full_with_timings,
+                    hash_single_fri::tamper_full
                 )
-            })?;
-            let verify_ms = ms(t);
-            if pch.sample_f128() != vch.sample_f128() {
-                return Err("single Mikros FRI FS mismatch".into());
-            }
-            let cases = if o.tamper && iteration == 0 {
-                hash_single_fri::tamper(o.kind, s, &proof)?
             } else {
-                Vec::new()
-            };
-            let t = Instant::now();
-            let encoded = bincode::serialize(&proof)?;
-            timings["serialization_ms"] = json!(ms(t));
-            let [gate_bytes, copy_bytes, shared_bytes] = hash_single_fri::proof_sizes(&proof)?;
-            if gate_bytes + copy_bytes + shared_bytes != encoded.len() as u64 {
-                return Err("single FRI proof component sizes do not sum to full proof".into());
+                sample_single_fri!(
+                    hash_single_fri::prove,
+                    hash_single_fri::verify_with_timings,
+                    hash_single_fri::tamper
+                )
             }
-            let gate_prover_ms = timings["gates_ms"].as_f64().unwrap();
-            let copy_prover_ms = timings["copy_prepare_ms"].as_f64().unwrap()
-                + timings["copy_ms"].as_f64().unwrap()
-                + timings["public_pcs_open_ms"].as_f64().unwrap();
-            let copy_verify_ms = verification.copy_ms + verification.public_pcs_ms;
-            let shared_prover_ms = prover_ms - gate_prover_ms - copy_prover_ms;
-            let shared_verifier_ms = verify_ms - verification.gate_ms - copy_verify_ms;
-            if shared_prover_ms < 0.0 || shared_verifier_ms < 0.0 {
-                return Err("single FRI constraint timers exceed E2E".into());
-            }
-            timings["constraint_breakdown"] = json!({
-                "gate":{"prover_ms":gate_prover_ms,"verifier_ms":verification.gate_ms,"proof_bytes":gate_bytes},
-                "copy":{"prover_ms":copy_prover_ms,"verifier_ms":copy_verify_ms,"proof_bytes":copy_bytes},
-                "shared":{"prover_ms":shared_prover_ms,"verifier_ms":shared_verifier_ms,"proof_bytes":shared_bytes}
-            });
-            (
-                encoded,
-                digest(&proof.commitment),
-                prover_ms,
-                verify_ms,
-                timings,
-                cases,
-            )
         } else if let Some(s) = &single_plonk {
             // Both proof types use exactly the same E2E timing and accounting.
             macro_rules! sample_single {
@@ -778,6 +905,7 @@ pub(crate) fn run_with_args(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             }
         } else {
             let union = f.union();
+            let matrix = matrix.expect("FLOCK public matrix");
             let owned = prepared.clone();
             let slot = UnionSlotProverInput::new(owned, matrix);
             let mut pch = flock_ch(o.kind);

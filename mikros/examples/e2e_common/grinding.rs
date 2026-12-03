@@ -75,6 +75,17 @@ impl GrindingChallenger {
         self.packed_column_bits = Some(usize::BITS - (degree - 1).leading_zeros());
         self
     }
+
+    /// Benchmark policy that squeezes directly and leaves the nonce stream empty.
+    pub fn without_grinding(mut self) -> Self {
+        self.inner
+            .observe_label(b"mikros-benchmark-copy-without-grinding-v1");
+        self.bits = 0;
+        self.first_bits = None;
+        self.next_bits = None;
+        self.packed_column_bits = None;
+        self
+    }
     pub fn finish(self) -> Result<(FsChallenger, Vec<u64>), String> {
         if !self.valid || (self.verifier && self.cursor != self.nonces.len()) {
             return Err("PIOP challenge grinding rejected".into());
@@ -116,6 +127,9 @@ impl Challenger for GrindingChallenger {
         self.inner.observe_f128_slice(xs);
     }
     fn sample_f128(&mut self) -> F128 {
+        if self.bits == 0 {
+            return self.inner.sample_f128();
+        }
         let initial_fingerprint = self.first_bits.is_some();
         let bits = self
             .first_bits
@@ -144,6 +158,9 @@ impl Challenger for GrindingChallenger {
         }
     }
     fn sample_f128_vec(&mut self, n: usize) -> Vec<F128> {
+        if self.bits == 0 {
+            return self.inner.sample_f128_vec(n);
+        }
         let initial_fingerprint = self.first_bits.is_some();
         let bits = self
             .first_bits
@@ -180,6 +197,29 @@ impl Challenger for GrindingChallenger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_challenges_require_no_copy_nonces() {
+        let base = FsChallenger::new(b"copy-without-grinding-test");
+        let mut prover = GrindingChallenger::prover(base.clone()).without_grinding();
+        let scalar = prover.sample_f128();
+        let vector = prover.sample_f128_vec(2);
+        let (mut prover, nonces) = prover.finish().unwrap();
+        assert!(nonces.is_empty());
+
+        let mut verifier = GrindingChallenger::verifier(base.clone(), &[]).without_grinding();
+        assert_eq!(verifier.sample_f128(), scalar);
+        assert_eq!(verifier.sample_f128_vec(2), vector);
+        let (mut verifier, _) = verifier.finish().unwrap();
+        assert_eq!(prover.sample_f128(), verifier.sample_f128());
+        assert!(
+            GrindingChallenger::verifier(base, &[0])
+                .without_grinding()
+                .finish()
+                .is_err()
+        );
+    }
+
     #[test]
     fn replay_and_tamper() {
         let run = |ch: &mut GrindingChallenger| {

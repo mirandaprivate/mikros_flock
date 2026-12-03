@@ -18,7 +18,7 @@ use crate::{
     sumcheck::{LayerProof, TreeProof},
 };
 use flock_core::zerocheck::univariate_skip::{SplitEqGhash, build_eq};
-use flock_field::F128;
+use flock_field::{F128, F256Unreduced};
 use flock_transcript::challenger::Challenger;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -30,16 +30,46 @@ use std::{
 
 mod aggregate_gfni;
 mod aggregate_kernel;
+mod aggregate_samples;
+mod aggregate_small;
 mod aggregate_stream32;
 mod aggregate_stream64;
 mod aggregate_tower;
+mod binary_fingerprint;
 mod copy_preparation;
 mod domain;
+mod hadamard_aggregation;
 mod projection_kernel;
 mod row_preparation;
+mod small_convolution;
+mod small_samples;
+mod subbyte_convolution;
+mod subbyte_interpolation;
+mod subbyte_parent;
+mod subbyte_projection;
+mod subbyte_samples;
+mod subbyte_weight_tower;
+mod subbyte_weights;
 pub use copy_preparation::{CopyPreparationPlan, CopyPreparationTimings};
 use domain::Domain;
+pub use hadamard_aggregation::{
+    hadamard_small_evaluations, hadamard_wide_certificate, warmup_hadamard_small,
+    warmup_hadamard_wide,
+};
+pub use projection_kernel::project_bit_linear_pair;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+pub(crate) use row_preparation::prepare_bit_tags_k32;
 pub use row_preparation::prepare_bounded_from_fn;
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+pub use row_preparation::prepare_bounded_k32_from_blocks;
 
 /// A deferred source query after removal of the public grand-product shift.
 /// Rows use low-bit-first MLE coordinates; columns need not be an MLE tensor.
@@ -133,6 +163,14 @@ struct PreparedTree {
     samples: Vec<Polys>,
 }
 
+impl Drop for PreparedTree {
+    fn drop(&mut self) {
+        for layer in &mut self.layers {
+            layer.release_coefficients();
+        }
+    }
+}
+
 /// Fixed-width, monic polynomials. The leading one is implicit; all other
 /// coefficients use the actual field width, including packed single-bit fields.
 #[derive(Clone)]
@@ -145,8 +183,7 @@ struct Polys {
 }
 
 pub fn prepare(source: &PreparedPermutation) -> Result<Prepared, Error> {
-    let reference = std::env::var_os("MIKROS_COPY_PREP_REFERENCE").is_some_and(|v| v == "1");
-    prepare_impl(source, reference)
+    prepare_impl(source, false)
 }
 
 /// Witness-dependent preparation for a one-shot proof with bounded storage.
@@ -154,10 +191,9 @@ pub fn prepare(source: &PreparedPermutation) -> Result<Prepared, Error> {
 pub fn prepare_bounded(source: &PreparedPermutation) -> Result<BoundedPrepared, Error> {
     let (kappa, _) = shape(source.statement())?;
     let domain = domain(source.statement().width)?;
-    let reference = std::env::var_os("MIKROS_COPY_PREP_REFERENCE").is_some_and(|v| v == "1");
     let trees = [
-        prepare_tree_impl(source.left(), kappa, &domain, reference, false),
-        prepare_tree_impl(source.right(), kappa, &domain, reference, false),
+        prepare_tree_impl(source.left(), kappa, &domain, false, false),
+        prepare_tree_impl(source.right(), kappa, &domain, false, false),
     ];
     Ok(BoundedPrepared(Prepared {
         statement: *source.statement(),
@@ -204,6 +240,21 @@ fn domain(width: usize) -> Result<Arc<Domain>, Error> {
 }
 
 impl Polys {
+    fn k64_buffer(len: usize) -> Vec<u8> {
+        if reuse_k64_buffer(len) {
+            crate::tree_pool::take_u8(POOL_SLOT, len)
+        } else {
+            vec![0; len]
+        }
+    }
+
+    fn release_coefficients(&mut self) {
+        let bytes = std::mem::take(&mut self.bytes);
+        if self.bits == 64 && reuse_k64_buffer(bytes.len()) {
+            crate::tree_pool::give_u8(POOL_SLOT, bytes);
+        }
+    }
+
     /// Convert eight bit-sliced source rows together into the initial monic
     /// linear polynomials. The common SWAR transpose replaces a separate
     /// width-bit scan for every row; padded rows remain canonical zero.
@@ -214,7 +265,37 @@ impl Polys {
             });
         }
         let stride = bits.div_ceil(8);
-        let mut bytes = vec![0u8; (count * bits).div_ceil(8)];
+        let len = (count * bits).div_ceil(8);
+        let mut bytes = if bits == 64 {
+            Self::k64_buffer(len)
+        } else {
+            vec![0; len]
+        };
+        let same_binary_layout = bits == 1 && source.width() <= 1;
+        let aligned_subbyte = source.rows().is_multiple_of(8)
+            && matches!((source.width(), bits), (2, 2) | (3 | 4, 4));
+        if same_binary_layout || aligned_subbyte || matches!(bits, 8 | 16 | 32 | 64) {
+            if same_binary_layout {
+                // A one-column oracle already has the leaf coefficient layout.
+                // Its last partial byte is canonical and the remaining bytes stay zero.
+                bytes[..source.bytes().len()].copy_from_slice(source.bytes());
+            } else if aligned_subbyte {
+                crate::bits::decode_subbyte_aligned_into(
+                    source,
+                    &mut bytes[..source.rows() / 8 * bits],
+                    bits,
+                );
+            } else {
+                crate::bits::decode_rows_into(source, &mut bytes, bits);
+            }
+            return Self {
+                count,
+                degree: 1,
+                bits,
+                stride,
+                bytes,
+            };
+        }
         // Eight field elements occupy exactly `bits` bytes, even for the
         // 1-, 2- and 4-bit subfields. Each worker owns disjoint output bytes.
         bytes
@@ -339,6 +420,12 @@ impl Polys {
     }
 }
 
+fn reuse_k64_buffer(len: usize) -> bool {
+    // Large proof configurations can release their full-size layers
+    // immediately. Reuse only the mid-sized allocation regime.
+    (1024 * 1024..=64 * 1024 * 1024).contains(&len)
+}
+
 fn prepare_tree(bits: &PackedBits, kappa: usize, domain: &Domain, reference: bool) -> PreparedTree {
     prepare_tree_impl(bits, kappa, domain, reference, true)
 }
@@ -353,15 +440,65 @@ fn prepare_tree_impl(
     let len = crate::padded_len(bits.rows()).unwrap();
     let mut layers = vec![Polys::leaves(bits, len, domain.base.base.bits, reference)];
     let mut samples = Vec::with_capacity(kappa.ilog2() as usize);
+    if !reference && !cache_samples && append_fused_parent_layers(&mut layers, domain) {
+        return PreparedTree { layers, samples };
+    }
     for _ in 0..kappa.ilog2() {
         let prev = layers.last().unwrap();
         let next = prepare_parent_layer(prev, kappa, domain);
-        if cache_samples {
+        if cache_samples
+            && !defer_small_samples(prev)
+            && !small_samples::compact_samples_enabled(prev)
+        {
             samples.push(prepare_parent_samples(prev, kappa, domain));
         }
         layers.push(next);
     }
     PreparedTree { layers, samples }
+}
+
+fn append_fused_parent_layers(layers: &mut Vec<Polys>, domain: &Domain) -> bool {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "gfni",
+        target_feature = "vpclmulqdq"
+    ))]
+    {
+        debug_assert_eq!(layers.len(), 1);
+        let leaves = &layers[0];
+        if let Some(parents) = subbyte_parent::prepare_k2_layers(leaves) {
+            layers.extend(parents);
+            return true;
+        }
+        if let Some(parents) = subbyte_parent::prepare_k4_layers(leaves) {
+            layers.extend(parents);
+            return true;
+        }
+        if leaves.bits == 16 && leaves.count >= 64 {
+            layers.extend(small_samples::parents16::prepare_layers(
+                leaves,
+                domain.base,
+            ));
+            return true;
+        }
+        if leaves.bits == 8 && leaves.count >= 256 {
+            layers.extend(small_samples::parents8::prepare_layers(leaves, domain.base));
+            return true;
+        }
+    }
+    let _ = (layers, domain);
+    false
+}
+
+fn defer_small_samples(prev: &Polys) -> bool {
+    // count * degree is invariant throughout the compact tree, so deferred
+    // layers form a suffix of the cached sample vector.
+    matches!(prev.bits, 8 | 16)
+        && prev.degree >= (128 / prev.bits) / 4
+        && prev.count * prev.degree >= 4096
 }
 
 fn prepare_parent_layer(prev: &Polys, kappa: usize, domain: &Domain) -> Polys {
@@ -382,45 +519,48 @@ fn prepare_parent_layer_prefix(
 ) -> Polys {
     let d = prev.degree;
     let rows = prev.count / kappa / 2;
-    Polys::generate_prefix(
-        rows * kappa,
-        active_parent_nodes(active, kappa),
-        2 * d,
-        prev.bits,
-        |node, out| {
-            let row = node / kappa;
-            let column = node % kappa;
-            let a = 2 * row * kappa + column;
-            let b = a + kappa;
-            if prev.bits == 32 && d <= 2 {
-                let a0 = prev.coefficient(a, 0);
-                let b0 = prev.coefficient(b, 0);
-                let p0 = domain.base.multiply(a0, b0);
-                out[0] = p0;
-                if d == 1 {
-                    out[1] = a0 ^ b0;
-                } else {
-                    let a1 = prev.coefficient(a, 1);
-                    let b1 = prev.coefficient(b, 1);
-                    let p1 = domain.base.multiply(a1, b1);
-                    // Monic quadratics: three products replace four while
-                    // preserving every coefficient, including padded X^2.
-                    out[1] = domain.base.multiply(a0 ^ a1, b0 ^ b1) ^ p0 ^ p1;
-                    out[2] = p1 ^ a0 ^ b0;
-                    out[3] = a1 ^ b1;
-                }
-                return;
+    let active = active_parent_nodes(active, kappa);
+    if matches!(prev.bits, 1 | 2 | 4) {
+        return subbyte_parent::prepare(prev, kappa, active, domain.base);
+    }
+    let byte_parent = matches!(prev.bits, 8 | 16);
+    let wide_parent = matches!((prev.bits, d), (32, 1 | 2) | (64, 1));
+    if byte_parent || wide_parent {
+        return small_samples::prepare_parents(prev, domain, active, true);
+    }
+    Polys::generate_prefix(rows * kappa, active, 2 * d, prev.bits, |node, out| {
+        let row = node / kappa;
+        let column = node % kappa;
+        let a = 2 * row * kappa + column;
+        let b = a + kappa;
+        if prev.bits == 32 && d <= 2 {
+            let a0 = prev.coefficient(a, 0);
+            let b0 = prev.coefficient(b, 0);
+            let p0 = domain.base.multiply(a0, b0);
+            out[0] = p0;
+            if d == 1 {
+                out[1] = a0 ^ b0;
+            } else {
+                let a1 = prev.coefficient(a, 1);
+                let b1 = prev.coefficient(b, 1);
+                let p1 = domain.base.multiply(a1, b1);
+                // Monic quadratics: three products replace four while
+                // preserving every coefficient, including padded X^2.
+                out[1] = domain.base.multiply(a0 ^ a1, b0 ^ b1) ^ p0 ^ p1;
+                out[2] = p1 ^ a0 ^ b0;
+                out[3] = a1 ^ b1;
             }
-            out.fill(0);
-            for i in 0..d {
-                let ai = prev.coefficient(a, i);
-                out[i + d] ^= ai ^ prev.coefficient(b, i);
-                for j in 0..d {
-                    out[i + j] ^= domain.base.multiply(ai, prev.coefficient(b, j));
-                }
+            return;
+        }
+        out.fill(0);
+        for i in 0..d {
+            let ai = prev.coefficient(a, i);
+            out[i + d] ^= ai ^ prev.coefficient(b, i);
+            for j in 0..d {
+                out[i + j] ^= domain.base.multiply(ai, prev.coefficient(b, j));
             }
-        },
-    )
+        }
+    })
 }
 
 fn prepare_parent_samples(prev: &Polys, kappa: usize, domain: &Domain) -> Polys {
@@ -433,6 +573,12 @@ fn prepare_parent_samples_prefix(
     domain: &Domain,
     active: usize,
 ) -> Polys {
+    if subbyte_samples::enabled(prev) {
+        return subbyte_samples::prepare(prev, domain, active);
+    }
+    if matches!(prev.bits, 8 | 16) {
+        return small_samples::prepare(prev, domain, active);
+    }
     let d = prev.degree;
     let rows = prev.count / kappa / 2;
     Polys::generate_prefix(
@@ -443,33 +589,46 @@ fn prepare_parent_samples_prefix(
         |node, out| {
             let row = node / (kappa - 1);
             let sample = node % (kappa - 1);
-            let mut a = [0u128; 64];
-            let mut b = [0u128; 64];
-            for j in 0..kappa {
-                let weight = domain.off_weights[sample][j];
-                for nu in 0..d {
-                    a[nu] ^= domain.field.multiply(
-                        weight,
-                        domain.lift(prev.coefficient(2 * row * kappa + j, nu)),
-                    );
-                    b[nu] ^= domain.field.multiply(
-                        weight,
-                        domain.lift(prev.coefficient((2 * row + 1) * kappa + j, nu)),
-                    );
-                }
-            }
-            out.fill(0);
-            for i in 0..d {
-                out[i + d] ^= a[i] ^ b[i];
-                for j in 0..d {
-                    out[i + j] ^= domain.field.multiply(a[i], b[j]);
-                }
-            }
+            supplementary_product(prev, domain, row, &domain.off_weights[sample], out);
         },
     )
 }
 
-struct DenseTree {
+/// Interpolate both monic children coefficientwise at a supplementary
+/// point, then multiply over the interpolation field. Their leading
+/// coefficients stay one because the interpolation weights sum to one.
+fn supplementary_product(
+    prev: &Polys,
+    domain: &Domain,
+    row: usize,
+    weights: &[u128],
+    out: &mut [u128],
+) {
+    let degree = prev.degree;
+    let upper = 2 * row * domain.kappa;
+    let lower = upper + domain.kappa;
+    let mut a = [0u128; 64];
+    let mut b = [0u128; 64];
+    for (column, &weight) in weights.iter().enumerate() {
+        for nu in 0..degree {
+            a[nu] ^= domain
+                .field
+                .multiply(weight, domain.lift(prev.coefficient(upper + column, nu)));
+            b[nu] ^= domain
+                .field
+                .multiply(weight, domain.lift(prev.coefficient(lower + column, nu)));
+        }
+    }
+    out.fill(0);
+    for i in 0..degree {
+        out[i + degree] ^= a[i] ^ b[i];
+        for j in 0..degree {
+            out[i + j] ^= domain.field.multiply(a[i], b[j]);
+        }
+    }
+}
+
+pub(crate) struct DenseTree {
     layers: Vec<Vec<F128>>,
     log_len: usize,
     recycle: bool,
@@ -514,20 +673,53 @@ fn extension_tree(
     let highest = prepared.layers.last().unwrap();
     let mut first = crate::tree_pool::take_f128(POOL_SLOT, highest.count);
     let mut projected = false;
-    if highest.bits == 32 && highest.stride == 16 {
+    let mut parents = None;
+    // Each top polynomial occupies 128 bits, including eight K16
+    // coefficients. Evaluation at z is the same binary-linear projection
+    // used for the wider coefficient fields.
+    let dense_k8 = highest.bits == 16 && highest.count >= 2048 && projection_kernel::available();
+    if (dense_k8 || matches!(highest.bits, 32 | 64)) && highest.stride == 16 {
         let mut power = F128::ONE;
         let mut basis = Vec::with_capacity(128);
         for _ in 0..highest.degree {
             basis.extend(base.base.basis().iter().map(|&b| b * power));
             power *= z;
         }
-        projected = projection_kernel::project_dense(
-            &highest.bytes,
-            highest.stride,
-            &basis,
-            power,
-            &mut first,
-        );
+        let mut parent_buffer = ((dense_k8 || highest.bits == 32)
+            && highest.count >= 2048
+            && cfg!(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "vpclmulqdq"
+            ))
+            && projection_kernel::available())
+        .then(|| crate::tree_pool::take_f128(POOL_SLOT, highest.count / 2));
+        projected = (dense_k8 || highest.bits == 32 || gfni_k64_projection(highest.bytes.len()))
+            && projection_kernel::project_dense(
+                &highest.bytes,
+                highest.stride,
+                &basis,
+                power,
+                &mut first,
+                parent_buffer.as_deref_mut(),
+            );
+        if projected {
+            // SAFETY: successful projection initialized every requested parent.
+            parents =
+                parent_buffer.map(|values| unsafe { crate::kernels::initialized_f128(values) });
+        } else {
+            projection_kernel::project_dense_portable(&highest.bytes, &basis, power, &mut first);
+            projected = true;
+        }
+    }
+    if !projected && use_direct_projection(base, highest.count, 32) {
+        for (i, dst) in first.iter_mut().enumerate() {
+            let value = (0..highest.degree).rev().fold(F128::ONE, |acc, degree| {
+                acc * z + base.embed(highest.coefficient(i, degree))
+            });
+            dst.write(value);
+        }
+        projected = true;
     }
     if !projected {
         let evaluator = PolynomialEvaluation::new(base.base, highest.degree * highest.bits, z);
@@ -541,14 +733,21 @@ fn extension_tree(
     }
     // SAFETY: the parallel traversal initialized each logical output slot.
     let first = unsafe { crate::kernels::initialized_f128(first) };
+    // When projection built the first parents, their time is included here.
     p.coefficient_eval_ms += elapsed(start);
-    build_extension_tree(first, p, recycle)
+    build_extension_tree(first, parents, p, recycle)
 }
 
-fn build_extension_tree(first: Vec<F128>, p: &mut Timings, recycle: bool) -> DenseTree {
+fn build_extension_tree(
+    first: Vec<F128>,
+    parents: Option<Vec<F128>>,
+    p: &mut Timings,
+    recycle: bool,
+) -> DenseTree {
     let start = Instant::now();
     let log_len = first.len().ilog2() as usize;
     let mut layers = vec![first];
+    layers.extend(parents);
     while layers.last().unwrap().len() > 1 {
         let prev = layers.last().unwrap();
         let mut next = crate::tree_pool::take_f128(POOL_SLOT, prev.len() / 2);
@@ -566,6 +765,30 @@ fn build_extension_tree(first: Vec<F128>, p: &mut Timings, recycle: bool) -> Den
     }
 }
 
+/// Build the full-field tree directly from dense source elements. Padding is
+/// the fingerprint shift applied to zero source entries.
+pub(crate) fn dense_extension_tree(
+    input: &[F128],
+    padded: usize,
+    z: F128,
+    p: &mut Timings,
+) -> DenseTree {
+    let start = Instant::now();
+    let mut leaves = crate::tree_pool::take_f128(POOL_SLOT, padded);
+    let (live, padding) = leaves.split_at_mut(input.len());
+    live.par_iter_mut()
+        .zip(input)
+        .with_min_len(2048)
+        .for_each(|(leaf, &a)| {
+            leaf.write(z + a);
+        });
+    padding.fill(std::mem::MaybeUninit::new(z));
+    // SAFETY: the parallel traversal and the padding write cover all leaves.
+    let leaves = unsafe { crate::kernels::initialized_f128(leaves) };
+    p.coefficient_eval_ms += elapsed(start);
+    build_extension_tree(leaves, None, p, true)
+}
+
 /// Aggregate base/intermediate-field coefficients before evaluating at z.
 fn aggregate(
     polys: &Polys,
@@ -576,10 +799,33 @@ fn aggregate(
 ) -> Vec<F128> {
     let rows = polys.count / columns;
     assert_eq!(rows, 1usize << point.len());
+    let small = polys.bits == field.base.bits && matches!(polys.bits, 8 | 16);
+    if small && rows <= 32 {
+        return aggregate_small::direct(polys, columns, field, point, powers);
+    }
+    if small && rows >= 256 {
+        return aggregate_small::bit_planes(polys, columns, field, point, powers);
+    }
+    aggregate_coefficients(polys, columns, field, point)
+        .chunks_exact(polys.degree)
+        .map(|coeff| evaluate_aggregated_coefficients(coeff.iter().copied(), powers))
+        .collect()
+}
+
+fn aggregate_coefficients(
+    polys: &Polys,
+    columns: usize,
+    field: &FastField,
+    point: &[F128],
+) -> Vec<F128> {
+    if matches!(polys.bits, 1 | 2 | 4) && point.len() >= 4 {
+        return aggregate_small::subbyte_coefficients(polys, columns, field, point);
+    }
     let eq = SplitEqGhash::with_n_hi(point, point.len() / 2);
+    assert_eq!(polys.count / columns, eq.hi.len() * eq.lo.len());
     let count = columns * polys.degree;
     let plan = aggregate_kernel::Plan::new(polys, columns, field, &eq.lo);
-    let coefficients = (0..eq.hi.len())
+    (0..eq.hi.len())
         .into_par_iter()
         .map(|block| {
             plan.block(block * eq.lo.len())
@@ -595,28 +841,59 @@ fn aggregate(
                 }
                 a
             },
-        );
+        )
+}
+
+fn evaluate_aggregated_coefficients(
+    coefficients: impl ExactSizeIterator<Item = F128>,
+    powers: &[F128],
+) -> F128 {
+    // The row weights sum to one, so the aggregate is also monic.
+    let leading = powers[coefficients.len()];
     coefficients
-        .chunks_exact(polys.degree)
-        .map(|coeff| {
-            coeff
-                .iter()
-                .zip(powers)
-                .fold(powers[polys.degree], |sum, (&a, &z)| sum + a * z)
+        .zip(powers)
+        .fold(leading, |sum, (coefficient, &power)| {
+            sum + coefficient * power
         })
-        .collect()
+}
+
+fn use_direct_projection(field: &FastField, count: usize, limit: usize) -> bool {
+    matches!(field.base.bits, 8 | 16) && count <= limit
+}
+
+// On tiny layers, a direct dot product costs less than building a complete
+// challenge-dependent 256-entry table for every byte of both child matrices.
+fn project_small_children(
+    polys: &Polys,
+    domain: &Domain,
+    scales: &[F128],
+    constant: F128,
+) -> [Vec<F128>; 2] {
+    let degree = polys.degree;
+    let kappa = domain.kappa;
+    [0, 1].map(|side| {
+        let mut out = crate::tree_pool::take_f128(POOL_SLOT, polys.count / kappa / 2);
+        for (row, dst) in out.iter_mut().enumerate() {
+            let mut sum = F256Unreduced::ZERO;
+            let first = (2 * row + side) * kappa;
+            for (col, scales) in scales.chunks_exact(degree).enumerate() {
+                for (i, &scale) in scales.iter().enumerate() {
+                    let coeff = domain.base.embed(polys.coefficient(first + col, i));
+                    sum ^= coeff.mul_unreduced(scale);
+                }
+            }
+            // The column weights sum to one, so the leading term is implicit.
+            dst.write(constant + sum.reduce());
+        }
+        // SAFETY: Every slot was written above.
+        unsafe { crate::kernels::initialized_f128(out) }
+    })
 }
 
 fn gfni_k64_projection(input_bytes: usize) -> bool {
-    if std::env::var_os("MIKROS_PERMUTATION_REFERENCE_PROJECTION").is_some_and(|value| value == "1")
-    {
-        return false;
-    }
     // Amortize challenge-dependent matrix setup on large K64 inputs. The
     // projection kernel checks GFNI/AVX-512 support and retains its fallback.
-    // Explicit 0/1 overrides remain available for differential measurements.
-    std::env::var_os("MIKROS_PERMUTATION_GFNI_PROJECTION")
-        .map_or(input_bytes >= 64 * 1024, |value| value == "1")
+    input_bytes >= 64 * 1024
 }
 
 /// Fuse column contraction and polynomial evaluation into public byte-linear
@@ -652,25 +929,44 @@ fn packed_children(
     // K64/kappa=2 leaves have the same 16-byte physical row shape as
     // K32/kappa=4 leaves. The GFNI map depends on the supplied bit images,
     // not on the subfield used to represent those bits.
-    let native = if (polys.bits == 32 && kappa == 4 && polys.degree <= 2)
-        || (polys.bits == 64
-            && kappa == 2
-            && polys.degree == 1
-            && gfni_k64_projection(polys.bytes.len()))
-    {
+    let k32 = polys.bits == 32 && kappa == 4 && polys.degree <= 2;
+    let k64 = polys.bits == 64 && kappa == 2 && polys.degree == 1;
+    let projected = if k32 || k64 {
         let basis: Vec<F128> = bases.iter().flatten().copied().collect();
-        projection_kernel::project(
-            &polys.bytes,
-            kappa * polys.stride,
-            &basis,
-            powers[polys.degree],
-            &mut a,
-            &mut b,
-        )
+        let mut projected = (k32 || gfni_k64_projection(polys.bytes.len()))
+            && projection_kernel::project(
+                &polys.bytes,
+                kappa * polys.stride,
+                &basis,
+                powers[polys.degree],
+                &mut a,
+                &mut b,
+            );
+        if !projected {
+            if polys.degree == 1 {
+                projection_kernel::project_portable::<16>(
+                    &polys.bytes,
+                    &basis,
+                    powers[1],
+                    &mut a,
+                    &mut b,
+                );
+            } else {
+                projection_kernel::project_portable::<32>(
+                    &polys.bytes,
+                    &basis,
+                    powers[2],
+                    &mut a,
+                    &mut b,
+                );
+            }
+            projected = true;
+        }
+        projected
     } else {
         false
     };
-    if !native {
+    if !projected {
         let tables: Vec<_> = bases.iter().map(|basis| linear_tables(basis)).collect();
         a.par_iter_mut()
             .zip(b.par_iter_mut())
@@ -687,13 +983,77 @@ fn packed_children(
                 b.write(bv);
             });
     }
-    // SAFETY: native success or the fallback initializes every a/b slot.
+    // SAFETY: the selected kernel initializes every a/b slot.
     unsafe {
         [
             crate::kernels::initialized_f128(a),
             crate::kernels::initialized_f128(b),
         ]
     }
+}
+
+/// The lockstep proof uses the same challenge and layout on both sides.
+/// Byte-aligned K8/K16 layers share a dot product's scales at small sizes
+/// and one affine lookup table per physical byte at larger sizes.
+fn packed_children_batch<const N: usize>(
+    polys: [&Polys; N],
+    domain: &Domain,
+    rho: &[F128],
+    powers: &[F128],
+) -> [[Vec<F128>; 2]; N] {
+    let left = polys[0];
+    if matches!(left.bits, 1 | 2 | 4) {
+        return subbyte_projection::children(polys, domain, rho, powers);
+    }
+    if !matches!(left.bits, 8 | 16) {
+        return polys.map(|side| packed_children(side, domain, rho, powers));
+    }
+    debug_assert!(polys[1..].iter().all(|right| {
+        (left.count, left.degree, left.bits, left.stride)
+            == (right.count, right.degree, right.bits, right.stride)
+    }));
+    let constant = powers[left.degree];
+    let scales = rho.iter().flat_map(|&column| {
+        powers[..left.degree]
+            .iter()
+            .map(move |&power| column * power)
+    });
+    if left.count <= 256 {
+        let scales: Vec<_> = scales.collect();
+        return polys.map(|side| project_small_children(side, domain, &scales, constant));
+    }
+    let subfield_basis = domain.base.base.basis();
+    let basis: Vec<_> = scales
+        .flat_map(|scale| subfield_basis.iter().map(move |&bit| bit * scale))
+        .collect();
+    let row_bytes = domain.kappa * left.stride;
+    let rows = left.count / domain.kappa / 2;
+    let tables = OnceLock::new();
+    polys.map(|side| {
+        let mut a = crate::tree_pool::take_f128(POOL_SLOT, rows);
+        let mut b = crate::tree_pool::take_f128(POOL_SLOT, rows);
+        let bytes = &side.bytes;
+        if rows < 64
+            || !projection_kernel::project(bytes, row_bytes, &basis, constant, &mut a, &mut b)
+        {
+            let tables = tables.get_or_init(|| linear_tables(&basis));
+            use projection_kernel::project_portable_with_tables as project;
+            match row_bytes {
+                16 => project::<16>(bytes, tables, constant, &mut a, &mut b),
+                32 => project::<32>(bytes, tables, constant, &mut a, &mut b),
+                64 => project::<64>(bytes, tables, constant, &mut a, &mut b),
+                128 => project::<128>(bytes, tables, constant, &mut a, &mut b),
+                _ => unreachable!("unexpected byte width for a K8 or K16 packed row"),
+            }
+        }
+        // SAFETY: project initializes all even and odd output slots.
+        unsafe {
+            [
+                crate::kernels::initialized_f128(a),
+                crate::kernels::initialized_f128(b),
+            ]
+        }
+    })
 }
 
 fn bind<C: Challenger>(statement: &CommittedStatement, c: &mut C) -> Result<(usize, usize), Error> {
@@ -735,9 +1095,10 @@ pub fn prove_bounded<C: Challenger>(
 
 /// Identical proof bytes and challenges, with a smaller peak for the 64-bit
 /// tag field (kappa=2). Each side's highest coefficient layer is released after
-/// its extension evaluations are written and before its upper tree is built.
-/// After extension GKR, that layer is recomputed from the retained leaves only
-/// for its column aggregate, then immediately dropped. This extra arithmetic
+/// its extension evaluations and any fused first parents are written.
+/// After extension GKR, its columns are recomputed one tile at a time and
+/// the constant quotient is aggregated directly from the leaf differences.
+/// This extra arithmetic
 /// is online and is included in packed_aggregate_ms. Other widths retain the
 /// ordinary bounded storage. K32 uses tiled coefficient/sample aggregation
 /// without changing its tree layout or transcript.
@@ -762,21 +1123,21 @@ impl PreparedStorage<'_> {
     fn release_layer(&mut self, level: usize) {
         if let Self::Owned(p) = self {
             for tree in &mut p.trees {
-                drop(std::mem::take(&mut tree.layers[level].bytes));
+                tree.layers[level].release_coefficients();
             }
         }
     }
 
     fn release_side_layer(&mut self, side: usize, level: usize) {
         if let Self::Owned(p) = self {
-            drop(std::mem::take(&mut p.trees[side].layers[level].bytes));
+            p.trees[side].layers[level].release_coefficients();
         }
     }
 }
 
 /// K64's degree-two coefficient word and its extension evaluation both occupy
-/// sixteen bytes. Their overlap is necessary only while evaluating this side,
-/// never while building the rest of this side or the second extension tree.
+/// sixteen bytes. Release the coefficients after projection and any fused
+/// first parents, before building the remaining levels or the other tree.
 fn extension_tree_compact(
     storage: &mut PreparedStorage<'_>,
     side: usize,
@@ -789,26 +1150,38 @@ fn extension_tree_compact(
     let highest = &prepared.trees[side].layers[1];
     debug_assert_eq!((highest.bits, highest.degree, highest.stride), (64, 2, 16));
     let mut first = crate::tree_pool::take_f128(POOL_SLOT, highest.count);
-    let projected = if gfni_k64_projection(highest.bytes.len()) {
-        let base = prepared.domain.base.base.basis();
-        let basis: Vec<_> = base
-            .iter()
-            .copied()
-            .chain(base.iter().map(|&b| b * z))
-            .collect();
-        projection_kernel::project_dense(&highest.bytes, 16, &basis, z.square(), &mut first)
+    let mut parents = None;
+    let base = prepared.domain.base.base.basis();
+    let basis: Vec<_> = base
+        .iter()
+        .copied()
+        .chain(base.iter().map(|&b| b * z))
+        .collect();
+    let constant = z.square();
+    let native = gfni_k64_projection(highest.bytes.len()) && projection_kernel::available();
+    // Fusing parents extends the lifetime of the coefficient buffer.
+    // Limit this overlap to 4 MiB in the compact mode.
+    let mut parent_buffer = (native
+        && (2048..=1 << 19).contains(&highest.count)
+        && cfg!(all(
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        )))
+    .then(|| crate::tree_pool::take_f128(POOL_SLOT, highest.count / 2));
+    if native
+        && projection_kernel::project_dense(
+            &highest.bytes,
+            16,
+            &basis,
+            constant,
+            &mut first,
+            parent_buffer.as_deref_mut(),
+        )
+    {
+        // SAFETY: the successful projection initialized all fused parents.
+        parents = parent_buffer.map(|values| unsafe { crate::kernels::initialized_f128(values) });
     } else {
-        false
-    };
-    if !projected {
-        let evaluator = PolynomialEvaluation::new(prepared.domain.base.base, 128, z);
-        first
-            .par_iter_mut()
-            .enumerate()
-            .with_min_len(1024)
-            .for_each(|(i, out)| {
-                out.write(evaluator.evaluate(highest.word(i)));
-            });
+        projection_kernel::project_dense_portable(&highest.bytes, &basis, constant, &mut first);
     }
     // SAFETY: the disjoint traversal wrote every logical output element.
     let first = unsafe { crate::kernels::initialized_f128(first) };
@@ -816,7 +1189,7 @@ fn extension_tree_compact(
     let start = Instant::now();
     storage.release_side_layer(side, 1);
     p.layer_release_ms += elapsed(start);
-    build_extension_tree(first, p, false)
+    build_extension_tree(first, parents, p, false)
 }
 
 fn prove_impl<C: Challenger>(
@@ -834,6 +1207,7 @@ fn prove_impl<C: Challenger>(
     for i in 0..kappa {
         powers.push(powers[i] * z);
     }
+    let fingerprint_tables = aggregate_samples::FingerprintTables::default();
     let mut timings = Timings::default();
     let stream32 = compact && bounded && kappa == 4 && domain.base.base.bits == 32;
     let compact = compact && bounded && kappa == 2;
@@ -857,8 +1231,20 @@ fn prove_impl<C: Challenger>(
     c.observe_f128_slice(&roots);
     c.observe_label(b"packed-permutation-extension-tree-v1");
     let extension_gkr_start = Instant::now();
+    let mut fold_scratch = (bounded && kappa == 8).then(|| {
+        let start = Instant::now();
+        let scratch = crate::fast_sumcheck::FoldScratch::for_tree(log_len - s);
+        timings.scratch_setup_ms += elapsed(start);
+        scratch
+    });
     let (extension, endpoints) = if bounded {
-        crate::fast_sumcheck::prove_pair_bounded(&mut a, &mut b, c, &mut timings)
+        crate::fast_sumcheck::prove_pair_bounded(
+            &mut a,
+            &mut b,
+            c,
+            &mut timings,
+            fold_scratch.as_mut(),
+        )
     } else {
         crate::fast_sumcheck::prove_pair(&mut a, &mut b, c, &mut timings, true, true)
     };
@@ -875,31 +1261,51 @@ fn prove_impl<C: Challenger>(
         c.observe_label(b"packed-permutation-polynomial-layer-v1");
         c.observe_bytes(&(level as u64).to_le_bytes());
         let start = Instant::now();
-        let reference_aggregate = std::env::var_os("MIKROS_PERMUTATION_REFERENCE_AGGREGATE")
-            .is_some_and(|value| value == "1");
-        let (columns, samples) = if stream32 && !reference_aggregate {
-            let [(ca, sa), (cb, sb)] = storage.get().trees.each_ref().map(|tree| {
-                aggregate_stream32::columns_and_samples(
-                    &tree.layers[level],
-                    Some(&tree.layers[level + 1]),
-                    &domain,
-                    &point,
-                    &powers,
-                )
+        let (columns, quotients) = if stream32 {
+            let [(ca, qa), (cb, qb)] = storage.get().trees.each_ref().map(|tree| {
+                let children = &tree.layers[level];
+                let parent = Some(&tree.layers[level + 1]);
+                aggregate_stream32::columns_and_quotient(children, parent, &domain, &point, &powers)
             });
-            ([ca, cb], [sa, sb])
-        } else if compact && !reference_aggregate {
+            ([ca, cb], [qa, qb])
+        } else if compact {
             // Recreate only a cache-sized coefficient tile and consume it
             // immediately. Both message components share the same leaf read.
+            let sides = storage
+                .get()
+                .trees
+                .each_ref()
+                .map(|tree| (&tree.layers[level], None));
+            let [(ca, qa), (cb, qb)] =
+                aggregate_stream64::columns_and_quotient_pair(sides, &domain, &point, &powers);
+            ([ca, cb], [qa, qb])
+        } else if small_samples::compact_samples_enabled(&storage.get().trees[0].layers[level]) {
             let [(ca, sa), (cb, sb)] = storage.get().trees.each_ref().map(|tree| {
-                aggregate_stream64::columns_and_samples(
+                small_samples::columns_and_samples(
                     &tree.layers[level],
+                    &tree.layers[level + 1],
                     &domain,
                     &point,
                     &powers,
                 )
             });
-            ([ca, cb], [sa, sb])
+            let quotients = [domain.quotient(&ca, &sa), domain.quotient(&cb, &sb)];
+            ([ca, cb], quotients)
+        } else if bounded
+            && subbyte_samples::enabled(&storage.get().trees[0].layers[level])
+            && aggregate_samples::reuse_highest_coefficient(&storage.get().trees[0].layers[level])
+        {
+            let [(ca, sa), (cb, sb)] = storage.get().trees.each_ref().map(|tree| {
+                aggregate_samples::columns_and_samples(
+                    &tree.layers[level],
+                    &tree.layers[level + 1],
+                    &domain,
+                    &point,
+                    &powers,
+                )
+            });
+            let quotients = [domain.quotient(&ca, &sa), domain.quotient(&cb, &sb)];
+            ([ca, cb], quotients)
         } else {
             let columns = storage.get().trees.each_ref().map(|tree| {
                 if compact {
@@ -914,24 +1320,26 @@ fn prove_impl<C: Challenger>(
                 aggregate(&tree.layers[level + 1], kappa, domain.base, &point, &powers)
             });
             let samples = storage.get().trees.each_ref().map(|tree| {
-                if bounded {
-                    // At most one side's off-domain coefficients is resident.
-                    let samples = prepare_parent_samples(&tree.layers[level], kappa, &domain);
-                    aggregate(&samples, kappa - 1, domain.field, &point, &powers)
+                if let Some(samples) = tree.samples.get(level) {
+                    aggregate(samples, kappa - 1, domain.field, &point, &powers)
+                } else if !bounded
+                    || defer_small_samples(&tree.layers[level])
+                    || small_samples::coefficient_first_enabled(&tree.layers[level])
+                {
+                    small_samples::aggregate_deferred(&tree.layers[level], &domain, &point, &powers)
                 } else {
-                    aggregate(
-                        &tree.samples[level],
-                        kappa - 1,
-                        domain.field,
+                    aggregate_samples::aggregate(
+                        &tree.layers[level],
+                        &domain,
                         &point,
                         &powers,
+                        &fingerprint_tables,
                     )
                 }
             });
-            (columns, samples)
+            let quotients = std::array::from_fn(|j| domain.quotient(&columns[j], &samples[j]));
+            (columns, quotients)
         };
-        let quotients =
-            std::array::from_fn::<_, 2, _>(|j| domain.quotient(&columns[j], &samples[j]));
         // Parent coefficients have now contributed their final message.
         storage.release_layer(level + 1);
         let aggregate_ms = elapsed(start);
@@ -943,17 +1351,18 @@ fn prove_impl<C: Challenger>(
             c.observe_f128_slice(&quotients[j]);
         }
         let x = column_challenge(&domain, c);
-        rho = domain.packing(x);
-        let psi = domain.vanishing(x);
+        let psi;
+        (rho, psi) = domain.packing_and_vanishing(x);
         values = std::array::from_fn(|j| {
             dot(&columns[j], &rho) + psi * domain::evaluate_extension(&quotients[j], x)
         });
         let start = Instant::now();
-        let children = storage
+        let child_layers = storage
             .get()
             .trees
             .each_ref()
-            .map(|tree| packed_children(&tree.layers[level], &domain, &rho, &powers));
+            .map(|tree| &tree.layers[level]);
+        let children = packed_children_batch(child_layers, &domain, &rho, &powers);
         if level == 0 {
             storage.release_layer(0);
         }
@@ -961,14 +1370,14 @@ fn prove_impl<C: Challenger>(
         timings.layer_materialize_ms += projection_ms;
         timings.packed_projection_ms += projection_ms;
         let (layers, next_point, next_values) = if bounded {
-            crate::fast_sumcheck::prove_weighted_pair_with_recycling(
+            crate::fast_sumcheck::prove_weighted_pair_bounded(
                 [&children[0][0], &children[1][0]],
                 [&children[0][1], &children[1][1]],
                 &point,
                 values,
                 c,
                 &mut timings,
-                false,
+                fold_scratch.as_mut(),
             )
         } else {
             crate::fast_sumcheck::prove_weighted_pair(
@@ -1021,12 +1430,12 @@ fn prove_impl<C: Challenger>(
     ))
 }
 
-fn verify_weighted_pair<C: Challenger>(
-    layers: [&LayerProof; 2],
+fn verify_weighted_batch<C: Challenger, const N: usize>(
+    layers: [&LayerProof; N],
     point: &[F128],
-    mut values: [F128; 2],
+    mut values: [F128; N],
     c: &mut C,
-) -> Result<(Vec<F128>, [F128; 2]), Error> {
+) -> Result<(Vec<F128>, [F128; N]), Error> {
     if layers.iter().any(|p| p.rounds.len() != point.len()) {
         return Err(Error::ProofShape);
     }
@@ -1037,7 +1446,7 @@ fn verify_weighted_pair<C: Challenger>(
         }
         let r = c.sample_f128();
         q.push(r);
-        for j in 0..2 {
+        for j in 0..N {
             let [g0, g2, g3] = layers[j].rounds[i];
             values[j] = g0 + r * (values[j] + g2 + g3 + r * (g2 + r * g3));
         }
@@ -1046,7 +1455,7 @@ fn verify_weighted_pair<C: Challenger>(
         .iter()
         .zip(&q)
         .fold(F128::ONE, |v, (&x, &y)| v * (F128::ONE + x + y));
-    for j in 0..2 {
+    for j in 0..N {
         if values[j] != equality * layers[j].left * layers[j].right {
             return Err(Error::Sumcheck);
         }
@@ -1102,12 +1511,12 @@ pub fn verify<C: Challenger>(
             c.observe_f128_slice(&layers[j].quotient);
         }
         let x = column_challenge(&domain, c);
-        rho = domain.packing(x);
-        let psi = domain.vanishing(x);
+        let psi;
+        (rho, psi) = domain.packing_and_vanishing(x);
         values = std::array::from_fn(|j| {
             dot(&layers[j].columns, &rho) + psi * domain::evaluate_extension(&layers[j].quotient, x)
         });
-        (point, values) = verify_weighted_pair(
+        (point, values) = verify_weighted_batch(
             [&layers[0].sumcheck, &layers[1].sumcheck],
             &point,
             values,
@@ -1139,6 +1548,35 @@ mod preparation_tests {
             (b.count, b.degree, b.bits, b.stride)
         );
         assert_eq!(a.bytes, b.bytes);
+    }
+
+    #[test]
+    fn k8_extension_projection_matches_horner_and_first_products() {
+        let domain = Domain::new(FastField::for_width(16).unwrap());
+        let mut rng = Rng::new(0x16_08_16);
+        let coefficients = values(4096 * 8, 16, &mut rng);
+        let top = Polys::generate(4096, 8, 16, |row, out| {
+            out.copy_from_slice(&coefficients[row * 8..(row + 1) * 8]);
+        });
+        let z = rng.f128();
+        let mut expected: Vec<_> = coefficients
+            .chunks_exact(8)
+            .map(|poly| {
+                poly.iter().rev().fold(F128::ONE, |acc, &coefficient| {
+                    acc * z + domain.base.embed(coefficient)
+                })
+            })
+            .collect();
+        let prepared = PreparedTree {
+            layers: vec![top],
+            samples: Vec::new(),
+        };
+        let tree = extension_tree(&prepared, domain.base, z, &mut Timings::default(), false);
+        assert_eq!(tree.layers[0], expected);
+        for actual in &tree.layers[1..] {
+            expected = expected.chunks_exact(2).map(|pair| pair[0] * pair[1]).collect();
+            assert_eq!(*actual, expected);
+        }
     }
 
     #[test]
@@ -1372,7 +1810,7 @@ mod preparation_tests {
     #[test]
     fn eight_row_leaf_decode_preserves_field_width_partial_groups_and_zero_padding() {
         let mut rng = Rng::new(0x83A7_1391);
-        for width in [1usize, 2, 4, 7, 8, 13, 16, 31, 32, 63, 64] {
+        for width in [1usize, 2, 3, 4, 7, 8, 13, 16, 31, 32, 63, 64] {
             for rows in [1usize, 3, 8, 16, 19, 24, 129, 1 << 16] {
                 let raw = values(rows, width, &mut rng);
                 let source = PackedBits::from_rows(&raw, width).unwrap();

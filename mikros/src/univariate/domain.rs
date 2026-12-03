@@ -43,7 +43,7 @@ fn quotient_gfni_requested() -> bool {
     if let Some(value) = QUOTIENT_GFNI_OVERRIDE.with(|slot| slot.get()) {
         return value;
     }
-    std::env::var_os("MIKROS_HADAMARD_GFNI_QUOTIENT").is_none_or(|value| value == "1")
+    true
 }
 
 #[cfg(test)]

@@ -46,7 +46,7 @@ fn batch_parallel_enabled() -> bool {
     if let Some(value) = BATCH_PARALLEL_OVERRIDE.with(|slot| slot.get()) {
         return value;
     }
-    std::env::var_os("MIKROS_IP_BATCH_PARALLEL").is_some_and(|value| value == "1")
+    false
 }
 
 #[cfg(test)]
@@ -517,6 +517,60 @@ pub fn prove_native_owned<C: Challenger>(
     prove_native(&mut scratch, None, challenger)
 }
 
+/// Two independently projected vectors and their fused first sumcheck message.
+pub struct ProjectedInnerProduct {
+    scratch: ProverScratch,
+    first: [F128; 2],
+}
+
+/// Project two vectors of 128-bit rows with independent bit-linear maps.
+/// Accumulate the first IP message while the projected rows are still hot.
+pub fn prepare_projected_rows(
+    a: &[u8],
+    b: &[u8],
+    a_bit_weights: &[F128; 128],
+    b_bit_weights: &[F128; 128],
+) -> ProjectedInnerProduct {
+    assert!((a.len() / 16).is_power_of_two());
+    let mut scratch = ProverScratch::default();
+    let first = crate::lookup::pack_projected_pair_with_message_into(
+        a,
+        b,
+        a_bit_weights,
+        b_bit_weights,
+        &mut scratch.a,
+        &mut scratch.b,
+    );
+    ProjectedInnerProduct { scratch, first }
+}
+
+impl ProjectedInnerProduct {
+    /// Use an independent projector that applies the supplied accumulator to
+    /// even-aligned row tiles and reduces their sum to the first message.
+    pub fn with_projector(
+        project: impl FnOnce(
+            fn(&[F128], &[F128]) -> [F256Unreduced; 2],
+        ) -> Option<((Vec<F128>, Vec<F128>), [F128; 2])>,
+    ) -> Option<Self> {
+        let ((a, b), first) = project(native_message_chunk)?;
+        assert_eq!(a.len(), b.len());
+        assert!(a.len().is_power_of_two());
+        Some(Self {
+            scratch: ProverScratch {
+                a,
+                b,
+                ..Default::default()
+            },
+            first,
+        })
+    }
+
+    /// Produce the same proof and terminal point as the native owned path.
+    pub fn prove<C: Challenger>(mut self, challenger: &mut C) -> (InnerProductProof, Vec<F128>) {
+        prove_native(&mut self.scratch, Some(self.first), challenger)
+    }
+}
+
 /// The same proof as [`prove_native_owned`] with a binary left input, stored
 /// low bit first. Expand only one cache-sized tile while folding the first
 /// round, rather than allocating one F128 per input bit. The messages, query
@@ -890,6 +944,49 @@ pub fn verify<C: Challenger>(
 mod batch_parallel_tests {
     use super::*;
     use flock_transcript::challenger::FsChallenger;
+
+    #[test]
+    fn projected_rows_match_separate_packing_and_transcript() {
+        use crate::{lookup::pack_rows, tensor::Kernel};
+        let mut rng = flock_field::test_rng::Rng::new(309);
+        let a_weights = std::array::from_fn(|_| rng.f128());
+        let b_weights = std::array::from_fn(|_| rng.f128());
+        for threads in [1, 3] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                for rows in [1, 2, 4, 8, 8192] {
+                    let mut a = vec![0; rows * 16];
+                    let mut b = vec![0; rows * 16];
+                    rng.fill_bytes(&mut a);
+                    rng.fill_bytes(&mut b);
+                    let mut separate = FsChallenger::new(b"ip-distinct-column-maps");
+                    let mut fused = separate.clone();
+                    let expected = prove_native_owned(
+                        pack_rows(&a, &a_weights, Kernel::Reference),
+                        pack_rows(&b, &b_weights, Kernel::Reference),
+                        &mut separate,
+                    );
+                    let actual =
+                        prepare_projected_rows(&a, &b, &a_weights, &b_weights).prove(&mut fused);
+                    let expected_next = separate.sample_f128();
+                    assert_eq!(actual, expected);
+                    assert_eq!(fused.sample_f128(), expected_next);
+                    if let Some(prepared) = ProjectedInnerProduct::with_projector(|accumulate| {
+                        mikros_permutation::packed::project_bit_linear_pair(
+                            &a, &b, &a_weights, &b_weights, accumulate,
+                        )
+                    }) {
+                        let mut native = FsChallenger::new(b"ip-distinct-column-maps");
+                        assert_eq!(prepared.prove(&mut native), expected);
+                        assert_eq!(native.sample_f128(), expected_next);
+                    }
+                }
+            });
+        }
+    }
 
     #[test]
     fn binary_left_native_matches_expanded_proof_and_transcript() {

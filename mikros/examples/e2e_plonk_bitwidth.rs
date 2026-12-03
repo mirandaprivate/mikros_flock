@@ -117,7 +117,6 @@ fn copy_challenger(c: &Circuit, challenger: GrindingChallenger) -> GrindingChall
     } else {
         // Ordinary Product-GKR has no packed-column challenges. Keep the
         // existing degree-dependent fingerprint and cubic-tail work policy.
-        // F256 fingerprints use one double-width challenge-vector event.
         challenger.permutation(c.h())
     }
 }
@@ -186,7 +185,7 @@ fn prove(s: &Setup) -> Result<(Proof, FsChallenger, Times, GrindingTimes)> {
     times.commit_ms = ms(t);
     let mut parent = bind(c, &witness, &s.public_cm);
     let gc = parent.fork(b"gates");
-    let cc = parent.fork(b"copy");
+    let mut cc = parent.fork(b"copy");
     event("online_gate_piop");
     let t = Instant::now();
     let mut g = GrindingChallenger::prover(gc);
@@ -199,7 +198,8 @@ fn prove(s: &Setup) -> Result<(Proof, FsChallenger, Times, GrindingTimes)> {
     times.release_ms += ms(t);
     event("online_copy_prepare");
     let t = Instant::now();
-    let prepared = copy::prepare(c, &z)?;
+    let position_mix = copy::mixing_challenge(c, &mut cc);
+    let prepared = copy::prepare(c, &z, position_mix)?;
     times.copy_prepare_ms = ms(t);
     event("online_copy_piop");
     let t = Instant::now();
@@ -288,7 +288,7 @@ fn verify(c: &Circuit, public_cm: &Commitment, p: &Proof) -> Result<(FsChallenge
     }
     let mut parent = bind(c, &p.witness, public_cm);
     let gc = parent.fork(b"gates");
-    let cc = parent.fork(b"copy");
+    let mut cc = parent.fork(b"copy");
     let mut times = VerifyTimes::default();
     let t = Instant::now();
     let mut g = GrindingChallenger::verifier(gc, &p.gate_nonces);
@@ -296,8 +296,9 @@ fn verify(c: &Circuit, public_cm: &Commitment, p: &Proof) -> Result<(FsChallenge
     let (gc, _) = g.finish()?;
     times.gate_ms = ms(t);
     let t = Instant::now();
+    let position_mix = copy::mixing_challenge(c, &mut cc);
     let mut cc = copy_challenger(c, GrindingChallenger::verifier(cc, &p.copy_nonces));
-    let cclaims = copy::verify(c, log_z, log_public, &p.copy, &mut cc)?;
+    let cclaims = copy::verify(c, log_z, log_public, &p.copy, position_mix, &mut cc)?;
     let (cc, _) = cc.finish()?;
     times.copy_ms = ms(t);
     let claims = merge(gclaims, cclaims);

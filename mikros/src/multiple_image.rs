@@ -25,6 +25,8 @@ use flock_transcript::challenger::Challenger;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+pub mod public_csc;
+
 const WIDTH: usize = 128;
 
 #[cfg(test)]
@@ -307,22 +309,17 @@ fn bind_public<C: Challenger>(log_n: usize, left: bool, source: &MatrixClaim, ch
     bind(log_n, source, ch);
 }
 
-/// Xi is base-field coordinate extraction, not multiplication by the random
-/// projection in F128. Reuse its allocation after sending the column message.
+/// Coordinate projection is F2-linear, and the public matrix is binary.
+/// Fold first so empty columns never need coordinate extraction.
 fn public_marginals(
     circuit: &dyn LincheckCircuit,
-    xi: &mut [F128],
+    xi: &[F128],
     projection: &[F128],
     left: bool,
     profile: bool,
 ) -> Result<PublicMarginal, String> {
     let start = profile.then(std::time::Instant::now);
-    let table = build_fold_byte_table(projection);
-    xi.par_iter_mut()
-        .for_each(|x| *x = project_coordinate(*x, &table));
-    let coordinate_ms = profile_elapsed(start);
-    let start = profile.then(std::time::Instant::now);
-    let (selected, unused) = if public_csc_single() {
+    let (mut selected, unused) = if public_csc_single() {
         let selected = circuit.fold_side(xi, left);
         if selected.len() != xi.len() {
             return Err("multiple image public circuit output shape".into());
@@ -335,11 +332,19 @@ fn public_marginals(
         }
         if left { (a, b) } else { (b, a) }
     };
+    let csc_ms = profile_elapsed(start);
+    let start = profile.then(std::time::Instant::now);
+    let table = build_fold_byte_table(projection);
+    selected.par_iter_mut().for_each(|x| {
+        if !x.is_zero() {
+            *x = project_coordinate(*x, &table);
+        }
+    });
     Ok(PublicMarginal {
         selected,
         unused,
-        coordinate_ms,
-        csc_ms: profile_elapsed(start),
+        coordinate_ms: profile_elapsed(start),
+        csc_ms,
     })
 }
 
@@ -361,7 +366,7 @@ pub fn prove_public<C: Challenger>(
         return Err("multiple image public circuit/input shape".into());
     }
     bind_public(log_n, left, source, ch);
-    let mut xi = tensor_high(&source.row_factors);
+    let xi = tensor_high(&source.row_factors);
     let columns = fold_1b_rows_naive(image, &xi);
     if dot(&columns, &source.column_weights) != source.value {
         return Err("multiple image public column scalar check".into());
@@ -372,7 +377,7 @@ pub fn prove_public<C: Challenger>(
         selected: rhs,
         unused,
         ..
-    } = public_marginals(circuit, &mut xi, &projection, left, false)?;
+    } = public_marginals(circuit, &xi, &projection, left, false)?;
     // Only allocation capacity is reused: prove_native rewrites its outputs
     // after the next challenge. No challenge-dependent value survives a proof.
     let mut scratch = ProverScratch::with_fold_buffers([xi, unused]);
@@ -417,8 +422,8 @@ pub fn verify_public<C: Challenger>(
     let mut point = inner_product::verify(&proof.ip, scalar, ch)
         .map_err(|e| format!("multiple image public IP: {e:?}"))?;
     point.reverse();
-    let mut xi = tensor_high(&source.row_factors);
-    let rhs = public_marginals(circuit, &mut xi, &projection, left, false)?.selected;
+    let xi = tensor_high(&source.row_factors);
+    let rhs = public_marginals(circuit, &xi, &projection, left, false)?.selected;
     if dot(&eq_low(&point), &rhs) != proof.ip.final_b {
         return Err("multiple image public terminal".into());
     }
@@ -631,7 +636,7 @@ pub fn prove_public_batch<C: Challenger>(
         return Err("multiple image public batch input shape".into());
     }
     let stage = profile.then(std::time::Instant::now);
-    let mut xi = tensor_high(&sources[0].row_factors);
+    let xi = tensor_high(&sources[0].row_factors);
     let row_weights_ms = profile_elapsed(stage);
     let stage = profile.then(std::time::Instant::now);
     let columns: Vec<_> = images
@@ -649,7 +654,7 @@ pub fn prove_public_batch<C: Challenger>(
         unused,
         coordinate_ms,
         csc_ms,
-    } = public_marginals(circuit, &mut xi, &projection, left, profile)?;
+    } = public_marginals(circuit, &xi, &projection, left, profile)?;
     let stage = profile.then(std::time::Instant::now);
     let mut scratch = ProverScratch::with_fold_buffers([xi, unused]);
     scratch.a = (0..n)
@@ -723,8 +728,8 @@ pub fn verify_public_batch<C: Challenger>(
     let mut point = inner_product::verify(&proof.ip, scalar, ch)
         .map_err(|e| format!("multiple image public batch IP: {e:?}"))?;
     point.reverse();
-    let mut xi = tensor_high(&sources[0].row_factors);
-    let rhs = public_marginals(circuit, &mut xi, &projection, left, false)?.selected;
+    let xi = tensor_high(&sources[0].row_factors);
+    let rhs = public_marginals(circuit, &xi, &projection, left, false)?.selected;
     if dot(&eq_low(&point), &rhs) != proof.ip.final_b {
         return Err("multiple image public batch terminal".into());
     }

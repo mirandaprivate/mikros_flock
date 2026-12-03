@@ -8,6 +8,7 @@
 
 use super::{PreparedWitness, TreeFixture, TreeVerifier};
 use flock_core::{
+    bits::transpose_8_u64s_to_64_bytes,
     challenger::Challenger,
     lincheck::LincheckCircuit,
     pcs::functional::{TensorClaim, row_weights},
@@ -47,7 +48,34 @@ fn dimensions(nu: usize, k_log: usize) -> Result<usize, String> {
     Ok(1usize << k_log)
 }
 
-/// Offline bit transpose from FLOCK's batch-major layout. No challenge is used.
+/// Transpose one constraint tile from 128 instance words to 128 instance masks.
+fn transpose_group<const STRIDE: usize>(instances: &[F128], constraints: &mut [F128]) {
+    debug_assert_eq!(instances.len(), 128);
+    debug_assert_eq!(constraints.iter().step_by(STRIDE).len(), 128);
+    for (lane_byte, lanes) in instances.chunks_exact(8).enumerate() {
+        let low = std::array::from_fn(|i| lanes[i].lo.to_le());
+        let high = std::array::from_fn(|i| lanes[i].hi.to_le());
+        let mut low_bits = [0u8; 64];
+        let mut high_bits = [0u8; 64];
+        transpose_8_u64s_to_64_bytes(&low, &mut low_bits);
+        transpose_8_u64s_to_64_bytes(&high, &mut high_bits);
+        let shift = (lane_byte % 8) * 8;
+        for (mask, byte) in constraints
+            .iter_mut()
+            .step_by(STRIDE)
+            .zip(low_bits.into_iter().chain(high_bits))
+        {
+            let limb = if lane_byte < 8 {
+                &mut mask.lo
+            } else {
+                &mut mask.hi
+            };
+            *limb |= u64::from(byte) << shift;
+        }
+    }
+}
+
+/// Bit transpose from FLOCK's batch-major layout. No challenge is used.
 pub fn prepare(
     witness: &PreparedWitness,
     nu: usize,
@@ -60,39 +88,34 @@ pub fn prepare(
     {
         return Err("two-group SHA source witness length".into());
     }
-    let transpose = |input: &[F128], interleaved: bool| {
-        (0..2 * k)
-            .into_par_iter()
-            .map(|output| {
-                let (group, constraint) = if interleaved {
-                    (output & 1, output >> 1)
-                } else {
-                    (output / k, output % k)
-                };
-                let chunk = constraint / 128;
-                let bit = constraint % 128;
-                let mut out = F128::ZERO;
-                for lane in 0..128 {
-                    let word = input[chunk * 256 + group * 128 + lane];
-                    let bit = if bit < 64 {
-                        word.lo >> bit
-                    } else {
-                        word.hi >> (bit - 64)
-                    } & 1;
-                    if lane < 64 {
-                        out.lo |= bit << lane;
-                    } else {
-                        out.hi |= bit << (lane - 64);
-                    }
-                }
-                out
-            })
-            .collect::<Vec<_>>()
+    let group_major = |input: &[F128]| {
+        let mut out = vec![F128::ZERO; 2 * k];
+        let (first, second) = out.split_at_mut(k);
+        input
+            .par_chunks_exact(256)
+            .zip(first.par_chunks_exact_mut(128))
+            .zip(second.par_chunks_exact_mut(128))
+            .for_each(|((tile, first), second)| {
+                let (low, high) = tile.split_at(128);
+                transpose_group::<1>(low, first);
+                transpose_group::<1>(high, second);
+            });
+        out
     };
+    let mut z = vec![F128::ZERO; 2 * k];
+    witness
+        .0
+        .par_chunks_exact(256)
+        .zip(z.par_chunks_exact_mut(256))
+        .for_each(|(input, output)| {
+            let (low, high) = input.split_at(128);
+            transpose_group::<2>(low, output);
+            transpose_group::<2>(high, &mut output[1..]);
+        });
     Ok(TransposedWitness {
-        z: transpose(&witness.0, true),
-        a: transpose(&witness.1, false),
-        b: transpose(&witness.2, false),
+        z,
+        a: group_major(&witness.1),
+        b: group_major(&witness.2),
     })
 }
 

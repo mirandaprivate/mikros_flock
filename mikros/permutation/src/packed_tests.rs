@@ -99,6 +99,48 @@ fn packed_polynomial_roundtrip_all_subfields_and_intermediate_embeddings() {
 }
 
 #[test]
+fn bounded_supplementary_points_match_cached_coefficients() {
+    for width in [1usize, 2, 3, 4, 8, 16, 31, 64] {
+        let kappa = 128 / width.next_power_of_two();
+        // K8/K16 need at least 4096 coefficients to reach the deferred
+        // supplementary path. Exercise that path with a padded input too.
+        let rows = if matches!(width, 8 | 16) {
+            (1 << 13) + 3
+        } else {
+            kappa * kappa + 3
+        };
+        let src = source(rows, width);
+        let (expected, expected_claims, expected_next) = {
+            let prepared = packed::prepare(&src).unwrap();
+            let mut prover = ch();
+            let (proof, claims, _) = packed::prove(&prepared, &mut prover).unwrap();
+            (
+                bincode::serialize(&proof).unwrap(),
+                claims,
+                prover.sample_f128(),
+            )
+        };
+
+        let mut prover = ch();
+        let (proof, claims, _) =
+            packed::prove_bounded(packed::prepare_bounded(&src).unwrap(), &mut prover).unwrap();
+        assert_eq!(
+            bincode::serialize(&proof).unwrap(),
+            expected,
+            "width {width}"
+        );
+        assert_eq!(claims, expected_claims, "width {width}");
+        assert_eq!(prover.sample_f128(), expected_next, "width {width}");
+        assert_eq!(
+            packed::verify(src.statement(), &proof, &mut ch()).unwrap(),
+            claims
+        );
+        authenticate(src.left(), &claims[0]);
+        authenticate(src.right(), &claims[1]);
+    }
+}
+
+#[test]
 fn packed_reused_tree_and_projection_buffers_overwrite_different_challenges() {
     // Above the pool's one-MiB threshold for both extension and child arrays.
     let src = source(1 << 19, 31);

@@ -134,6 +134,7 @@ docs/*.toc
 /gruen/server64/summarize_run.py
 /mikros/univariate_latex_provenance.json
 *.tar.gz
+!/mikros/benches/fixtures/pio-bitwidth-paper.tar.gz
 *.tar.gz.sha256
 *.zip
 *.proofs/

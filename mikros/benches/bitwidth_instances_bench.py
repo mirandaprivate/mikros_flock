@@ -317,7 +317,7 @@ def run(o, *, available=available_memory_gib, launcher=run_guarded, affinity=Non
     cpu = (o.cpu if o.cpu is not None else allowed[0]) if o.threads == 1 else None
     require(cpu is None or cpu in allowed, "selected CPU is outside allowed affinity")
     env = environment(o.threads)
-    for key in ("RAAFOLD_PROFILE_STAGES", "ADDITIVE_FRI_PROFILE_STAGES", "MIKROS_PERMUTATION_PROFILE"):
+    for key in ("RAAFOLD_PROFILE_STAGES", "ADDITIVE_FRI_PROFILE_STAGES"):
         env.pop(key, None)
     identity = {"worker_sha256": digest(o.worker_bin), "time_sha256": digest(o.time_bin),
                 "source_sha256": {p.name: digest(p) for p in [Path(__file__), Path(__file__).with_name("paper_bench.py"),

@@ -67,6 +67,10 @@ name = "binary_hadamard"
 harness = false
 
 [[bench]]
+name = "pio_bitwidth"
+harness = false
+
+[[bench]]
 name = "e2e_single_constraints"
 harness = false
 

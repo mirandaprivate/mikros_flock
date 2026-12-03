@@ -14,22 +14,26 @@ use flock_core::{
 };
 use flock_field::F128;
 use mikros_permutation::{
+    claims::{LinearQuery, OracleClaim},
     field::SmallField,
     packed,
     permutation::{self, CommittedStatement},
+    profile::Engine,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SingleProof {
-    pub permutation: packed::Proof,
+pub struct SingleProof<P = packed::Proof> {
+    pub permutation: P,
     /// Sigma, then identity; each value includes its wire-block prefix.
     pub wire_values: [[F128; 3]; 2],
     /// Wire-major, then low-to-high position digits: exactly 3*h values.
     pub label_values: Vec<F128>,
 }
+
+pub type FullProof = SingleProof<permutation::Proof>;
 
 fn check_circuit(c: &Circuit) -> Result<(), String> {
     if !(7..=30).contains(&c.log_gates) || c.io.len() > c.n() {
@@ -91,6 +95,27 @@ fn packed_binary_query(c: &Circuit, claim: &packed::Claim) -> Result<TensorClaim
             .map(|i| claim.column_weights[i & (kappa - 1)] * low[i >> s])
             .collect(),
         rows: pairs(&claim.row_point[7 - s..]),
+        value: claim.value,
+    })
+}
+
+fn full_binary_query(c: &Circuit, claim: &OracleClaim) -> Result<TensorClaim, String> {
+    let width = (c.h() + 1).next_power_of_two();
+    let field = SmallField::for_width(width).map_err(|e| e.to_string())?;
+    let LinearQuery::Rows {
+        point,
+        basis,
+        row_offset: 0,
+    } = &claim.query
+    else {
+        return Err("single full-width copy terminal shape".into());
+    };
+    if point.len() != c.h() || basis.as_slice() != field.basis() {
+        return Err("single full-width copy terminal shape".into());
+    }
+    Ok(TensorClaim {
+        columns: tensor(&point[..7]),
+        rows: pairs(&point[7..]),
         value: claim.value,
     })
 }
@@ -192,22 +217,30 @@ fn evaluate_terminals(
     full: &[TensorClaim; 2],
 ) -> ([[F128; 3]; 2], Vec<F128>) {
     let m = c.wire_words();
-    let evaluators = full.each_ref().map(BinaryEvaluation::new);
-    let wire_values = std::array::from_fn(|side| {
+    let evaluate_wires = |query: &TensorClaim, evaluator: &BinaryEvaluation| {
         std::array::from_fn(|wire| {
-            prefix(&full[side], wire)
-                * evaluators[side].evaluate(&z[wire * m..(wire + 1) * m], &full[side].columns)
+            prefix(query, wire) * evaluator.evaluate(&z[wire * m..(wire + 1) * m], &query.columns)
         })
-    });
+    };
+    let first = BinaryEvaluation::new(&full[0]);
+    let left_wires = evaluate_wires(&full[0], &first);
+    // The lockstep proof supplies the same tensor weights to both sides.
+    // The tags differ, but the two contractions of the original witness agree.
+    let right_wires =
+        if full[0].rows == full[1].rows && full[0].columns == full[1].columns {
+            left_wires
+        } else {
+            evaluate_wires(&full[1], &BinaryEvaluation::new(&full[1]))
+        };
     let label_values = (0..3 * c.h())
         .into_par_iter()
         .map(|i| {
             let block = 5 + i;
             prefix(&full[0], i / c.h())
-                * evaluators[0].evaluate(&public[block * m..(block + 1) * m], &full[0].columns)
+                * first.evaluate(&public[block * m..(block + 1) * m], &full[0].columns)
         })
         .collect();
-    (wire_values, label_values)
+    ([left_wires, right_wires], label_values)
 }
 
 fn single_expand(
@@ -217,16 +250,26 @@ fn single_expand(
     proof: &SingleProof,
     terminals: &[packed::Claim; 2],
 ) -> Result<Claims, String> {
+    let queries = [
+        packed_binary_query(c, &terminals[0])?,
+        packed_binary_query(c, &terminals[1])?,
+    ];
+    expand_terminals(c, log_z, log_public, proof, &queries)
+}
+
+fn expand_terminals<P>(
+    c: &Circuit,
+    log_z: usize,
+    log_public: usize,
+    proof: &SingleProof<P>,
+    full: &[TensorClaim; 2],
+) -> Result<Claims, String> {
     if proof.label_values.len() != 3 * c.h() {
         return Err("single copy label message shape".into());
     }
     let d = (c.h() + 1).next_power_of_two();
     let field = SmallField::for_width(d).map_err(|e| e.to_string())?;
     let basis = field.basis();
-    let full = [
-        packed_binary_query(c, &terminals[0])?,
-        packed_binary_query(c, &terminals[1])?,
-    ];
     let mut output = Claims::default();
     for side in 0..2 {
         let wire = proof.wire_values[side]
@@ -245,7 +288,7 @@ fn single_expand(
             identity_wires(c, &full[side], basis)
         };
         if labels + basis[d - 1] * wire + public_contribution(c, &full[side], side, field)
-            != terminals[side].value
+            != full[side].value
         {
             return Err(format!("single copy side {side} recombination"));
         }
@@ -263,6 +306,13 @@ fn single_expand(
         })
         .collect();
     Ok(output)
+}
+
+fn observe_terminals<P, C: Challenger>(proof: &SingleProof<P>, ch: &mut C) {
+    for values in &proof.wire_values {
+        ch.observe_f128_slice(values);
+    }
+    ch.observe_f128_slice(&proof.label_values);
 }
 
 /// Rejection sampling applies only to the initial fingerprint challenge.
@@ -365,6 +415,38 @@ pub struct PreparationTimings {
     pub input_ms: f64,
     pub layers_ms: f64,
     pub samples_ms: f64,
+}
+
+/// Prepare the same position/value tags for a tree with full-extension arithmetic.
+pub fn prepare_full(
+    c: &Circuit,
+    z: &[F128],
+) -> Result<(permutation::PreparedCoefficients, PreparationTimings), String> {
+    check_circuit(c)?;
+    if z.len() != c.witness_words() {
+        return Err("single full-width copy preparation shape".into());
+    }
+    let start = Instant::now();
+    let source = permutation::prepare(c.single_copy_source(z, 0), c.single_copy_source(z, 1))
+        .map_err(|e| format!("single full-width copy source: {e}"))?;
+    let input_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let start = Instant::now();
+    let prepared = permutation::prepare_tree_coefficients(
+        &source,
+        permutation::Options {
+            strategy: permutation::Strategy::FullExtension,
+            ..permutation::Options::default()
+        },
+    )
+    .map_err(|e| format!("single full-width copy preparation: {e}"))?;
+    Ok((
+        prepared,
+        PreparationTimings {
+            input_ms,
+            layers_ms: start.elapsed().as_secs_f64() * 1000.0,
+            samples_ms: 0.0,
+        },
+    ))
 }
 
 /// The reference switch selects the previous v6 SWAR path. Both modes still
@@ -484,11 +566,8 @@ pub fn single_prove<C: Challenger>(
         wire_values,
         label_values,
     };
-    for values in &proof.wire_values {
-        ch.observe_f128_slice(values);
-    }
-    ch.observe_f128_slice(&proof.label_values);
-    let claims = single_expand(c, log_z, log_public, &proof, &terminals)?;
+    observe_terminals(&proof, ch);
+    let claims = expand_terminals(c, log_z, log_public, &proof, &full)?;
     if let Some(start) = start {
         eprintln!(
             "e2e_piop_trace copy=mikros-single stage=source_terminals ms={:.6}",
@@ -521,11 +600,81 @@ pub fn single_verify<C: Challenger>(
         },
     )
     .map_err(|e| format!("single packed replay: {e}"))?;
-    for values in &proof.wire_values {
-        ch.observe_f128_slice(values);
-    }
-    ch.observe_f128_slice(&proof.label_values);
+    observe_terminals(proof, ch);
     single_expand(c, log_z, log_public, proof, &terminals)
+}
+
+const FULL_COPY_DOMAIN: &[u8] = b"mikros-plonk-single-copy-full-extension-v1";
+
+pub fn prove_full<C: Challenger>(
+    c: &Circuit,
+    z: &[F128],
+    public: &[F128],
+    prepared: &permutation::PreparedCoefficients,
+    ch: &mut C,
+) -> Result<(FullProof, Claims), String> {
+    let (log_z, log_public) = input_layout(c, z, public)?;
+    let statement = CommittedStatement::new(c.copy_len(), (c.h() + 1).next_power_of_two())
+        .map_err(|e| e.to_string())?;
+    if prepared.statement() != &statement
+        || prepared.options().strategy != permutation::Strategy::FullExtension
+    {
+        return Err("single prepared full-width copy shape".into());
+    }
+    ch.observe_label(FULL_COPY_DOMAIN);
+    let (permutation, terminals, _, _) = permutation::prove_prepared_lockstep(
+        prepared,
+        Engine::Registers,
+        &mut NonzeroFirst {
+            inner: ch,
+            first: true,
+        },
+    )
+    .map_err(|e| format!("single full-width copy: {e}"))?;
+    let full = [
+        full_binary_query(c, &terminals.evaluations[0])?,
+        full_binary_query(c, &terminals.evaluations[1])?,
+    ];
+    let (wire_values, label_values) = evaluate_terminals(c, z, public, &full);
+    let proof = SingleProof {
+        permutation,
+        wire_values,
+        label_values,
+    };
+    observe_terminals(&proof, ch);
+    let claims = expand_terminals(c, log_z, log_public, &proof, &full)?;
+    Ok((proof, claims))
+}
+
+pub fn verify_full<C: Challenger>(
+    c: &Circuit,
+    log_z: usize,
+    log_public: usize,
+    proof: &FullProof,
+    ch: &mut C,
+) -> Result<Claims, String> {
+    check_layout(c, log_z, log_public)?;
+    if proof.label_values.len() != 3 * c.h() {
+        return Err("single full-width copy proof shape".into());
+    }
+    let statement = CommittedStatement::new(c.copy_len(), (c.h() + 1).next_power_of_two())
+        .map_err(|e| e.to_string())?;
+    ch.observe_label(FULL_COPY_DOMAIN);
+    let terminals = permutation::verify_committed_lockstep(
+        &statement,
+        &proof.permutation,
+        &mut NonzeroFirst {
+            inner: ch,
+            first: true,
+        },
+    )
+    .map_err(|e| format!("single full-width replay: {e}"))?;
+    let full = [
+        full_binary_query(c, &terminals.evaluations[0])?,
+        full_binary_query(c, &terminals.evaluations[1])?,
+    ];
+    observe_terminals(proof, ch);
+    expand_terminals(c, log_z, log_public, proof, &full)
 }
 
 #[cfg(test)]
@@ -716,6 +865,33 @@ mod tests {
         bad.label_values.pop();
         assert!(single_verify(&c, logs.0, logs.1, &bad, &mut ch()).is_err());
         assert!(single_verify(&c, logs.0 + 1, logs.1, &proof, &mut ch()).is_err());
+    }
+
+    #[test]
+    fn full_width_copy_replays_and_authenticates_terminal_claims() {
+        let (c, z) = super::super::fixture::tiny_fixture();
+        let public = c.public();
+        let log_z = z.len().ilog2() as usize;
+        let log_public = public.len().ilog2() as usize;
+        let (prepared, _) = prepare_full(&c, &z).unwrap();
+        let mut prover = ch();
+        let (proof, claims) = prove_full(&c, &z, &public, &prepared, &mut prover).unwrap();
+        let mut verifier = ch();
+        let verified = verify_full(&c, log_z, log_public, &proof, &mut verifier).unwrap();
+        assert_eq!(claims.witness, verified.witness);
+        assert_eq!(claims.public, verified.public);
+        assert_claims(&z, &public, &verified);
+        assert_eq!(prover.sample_f128(), verifier.sample_f128());
+
+        let mut bad = proof.clone();
+        bad.permutation.roots[0] += F128::ONE;
+        assert!(verify_full(&c, log_z, log_public, &bad, &mut ch()).is_err());
+        let mut bad = proof.clone();
+        bad.label_values[0] += F128::ONE;
+        assert!(verify_full(&c, log_z, log_public, &bad, &mut ch()).is_err());
+        let mut bad = proof;
+        bad.wire_values[1][0] += F128::ONE;
+        assert!(verify_full(&c, log_z, log_public, &bad, &mut ch()).is_err());
     }
 
     #[test]

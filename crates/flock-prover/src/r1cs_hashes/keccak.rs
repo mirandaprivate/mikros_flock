@@ -72,7 +72,8 @@
 
 use flock_core::field::F128;
 use flock_core::lincheck::LincheckCircuit;
-use flock_core::r1cs::BlockR1cs;
+use flock_core::r1cs::{BlockR1cs, SparseBinaryMatrix};
+use std::{collections::TryReserveError, sync::OnceLock};
 
 // ===========================================================================
 // Keccak-f[1600] primitives
@@ -597,6 +598,212 @@ pub fn build_block_r1cs(n_keccaks_log: usize) -> BlockR1cs {
     r1cs
 }
 
+#[derive(Clone, Copy)]
+enum CompactRow {
+    Empty,
+    Wire(usize),
+    Expanded {
+        bit: usize,
+        largest_power: usize,
+        smallest_power: usize,
+        constant: bool,
+    },
+}
+
+struct CompactMatrixExpansion {
+    // Bit j of power_rows[p][s] addresses the lane-contiguous input coordinate j.
+    power_rows: Vec<Vec<Lanes>>,
+    prefix_nonzeros: Vec<Vec<usize>>,
+    chi_constants: Vec<State>,
+    output_constants: State,
+}
+
+impl CompactMatrixExpansion {
+    fn get() -> &'static Self {
+        static EXPANSION: OnceLock<CompactMatrixExpansion> = OnceLock::new();
+        EXPANSION.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        let preimages: Vec<_> = (0..STATE_BITS)
+            .map(|s| theta_rho_pi_preimage(s % 5, (s / 5) % 5, s / N_LANES))
+            .collect();
+        let mut identity = vec![[0u64; N_LANES]; STATE_BITS];
+        for (s, row) in identity.iter_mut().enumerate() {
+            row[s % N_LANES] = 1 << (s / N_LANES);
+        }
+        let mut power_rows = vec![identity];
+        let mut prefix_nonzeros = vec![vec![1; STATE_BITS]];
+        let mut chi_constants = Vec::with_capacity(N_T);
+        let mut rc = [false; STATE_BITS];
+        for round_constant in ROUND_CONSTANTS {
+            let previous = power_rows.last().unwrap();
+            let mut power = vec![[0u64; N_LANES]; STATE_BITS];
+            let mut next_rc = [false; STATE_BITS];
+            for ((row, constant), taps) in power.iter_mut().zip(&mut next_rc).zip(&preimages) {
+                for &tap in taps {
+                    for (word, &input) in row.iter_mut().zip(&previous[tap]) {
+                        *word ^= input;
+                    }
+                    *constant ^= rc[tap];
+                }
+            }
+            let counts = power
+                .iter()
+                .zip(prefix_nonzeros.last().unwrap())
+                .map(|(row, &prefix)| {
+                    prefix
+                        + row
+                            .iter()
+                            .map(|word| word.count_ones() as usize)
+                            .sum::<usize>()
+                })
+                .collect();
+            power_rows.push(power);
+            prefix_nonzeros.push(counts);
+            chi_constants.push(next_rc);
+            for z in 0..LANE_BITS {
+                next_rc[state_idx(0, 0, z)] ^= round_constant >> z & 1 != 0;
+            }
+            rc = next_rc;
+        }
+        Self {
+            power_rows,
+            prefix_nonzeros,
+            chi_constants,
+            output_constants: rc,
+        }
+    }
+
+    fn rows(&self, row: usize) -> [CompactRow; 2] {
+        use CompactRow::{Empty, Expanded, Wire};
+        let logical_bit = |offset: usize| offset / LANE_BITS + N_LANES * (offset % LANE_BITS);
+        if (STATE0_BIT_BASE..STATE0_BIT_BASE + STATE_SIZE_BITS).contains(&row) {
+            return [Wire(row), Wire(Z_CONST)];
+        }
+        if (STATE24_BIT_BASE..STATE24_BIT_BASE + STATE_SIZE_BITS).contains(&row) {
+            let bit = logical_bit(row - STATE24_BIT_BASE);
+            return [
+                Expanded {
+                    bit,
+                    largest_power: N_T,
+                    smallest_power: 0,
+                    constant: self.output_constants[bit],
+                },
+                Wire(Z_CONST),
+            ];
+        }
+        if row == Z_CONST {
+            return [Wire(Z_CONST); 2];
+        }
+        if (T_PACKED_BIT_BASE..USEFUL_BITS).contains(&row) {
+            let index = row - T_PACKED_BIT_BASE;
+            let round = index / STATE_SIZE_BITS;
+            let bit = logical_bit(index % STATE_SIZE_BITS);
+            let x = bit % 5;
+            return [1, 2].map(|shift| {
+                let bit = bit - x + (x + shift) % 5;
+                Expanded {
+                    bit,
+                    largest_power: round + 1,
+                    smallest_power: 1,
+                    constant: self.chi_constants[round][bit] ^ (shift == 1),
+                }
+            });
+        }
+        [Empty; 2]
+    }
+
+    fn nonzeros(&self, form: CompactRow) -> usize {
+        match form {
+            CompactRow::Empty => 0,
+            CompactRow::Wire(_) => 1,
+            CompactRow::Expanded {
+                bit,
+                largest_power,
+                smallest_power,
+                constant,
+            } => {
+                let upper = self.prefix_nonzeros[largest_power][bit];
+                let lower = if smallest_power == 0 {
+                    0
+                } else {
+                    self.prefix_nonzeros[smallest_power - 1][bit]
+                };
+                upper - lower + usize::from(constant)
+            }
+        }
+    }
+
+    fn materialize(&self, form: CompactRow) -> Result<Vec<usize>, TryReserveError> {
+        let mut columns = Vec::new();
+        columns.try_reserve_exact(self.nonzeros(form))?;
+        match form {
+            CompactRow::Empty => {}
+            CompactRow::Wire(column) => columns.push(column),
+            CompactRow::Expanded {
+                bit,
+                largest_power,
+                smallest_power,
+                constant,
+            } => {
+                let append = |columns: &mut Vec<usize>, base, power: usize| {
+                    for (lane, &word) in self.power_rows[power][bit].iter().enumerate() {
+                        let mut word = word;
+                        while word != 0 {
+                            columns.push(base + lane * LANE_BITS + word.trailing_zeros() as usize);
+                            word &= word - 1;
+                        }
+                    }
+                };
+                append(&mut columns, STATE0_BIT_BASE, largest_power);
+                if constant {
+                    columns.push(Z_CONST);
+                }
+                for (round, power) in (smallest_power..largest_power).rev().enumerate() {
+                    append(
+                        &mut columns,
+                        T_PACKED_BIT_BASE + round * STATE_SIZE_BITS,
+                        power,
+                    );
+                }
+            }
+        }
+        Ok(columns)
+    }
+}
+
+/// Exact A/B entry counts without allocating the expanded sparse matrices.
+pub fn sparse_matrix_nonzeros() -> [usize; 2] {
+    let expansion = CompactMatrixExpansion::get();
+    (0..K).fold([0, 0], |mut totals, row| {
+        for (total, form) in totals.iter_mut().zip(expansion.rows(row)) {
+            *total += expansion.nonzeros(form);
+        }
+        totals
+    })
+}
+
+/// Materialize the compact walker's public A/B matrices for explicit lookup preprocessing.
+/// Wire indices and C=I follow the compact statement. The row postings
+/// alone consume `sparse_matrix_nonzeros().iter().sum::<usize>() * size_of::<usize>()` bytes.
+pub fn build_sparse_matrices() -> Result<(SparseBinaryMatrix, SparseBinaryMatrix), TryReserveError>
+{
+    let expansion = CompactMatrixExpansion::get();
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    a.try_reserve_exact(K)?;
+    b.try_reserve_exact(K)?;
+    for row in 0..K {
+        let [left, right] = expansion.rows(row);
+        a.push(expansion.materialize(left)?);
+        b.push(expansion.materialize(right)?);
+    }
+    Ok((
+        SparseBinaryMatrix::new(K, K, a),
+        SparseBinaryMatrix::new(K, K, b),
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Witness generation
 // ---------------------------------------------------------------------------
@@ -729,48 +936,88 @@ impl LincheckCircuit for KeccakLincheckCircuit {
     }
 
     fn fold_alpha_batched(&self, alpha: F128, eq_inner: &[F128]) -> Vec<F128> {
-        assert_eq!(eq_inner.len(), K, "eq_inner length must equal n_cols = K");
-        let mut comb = vec![F128::ZERO; K];
+        fold_keccak_marginals::<true, true>(alpha, eq_inner)
+    }
 
-        // ---- Row 0 (const): A = [Z_CONST], B = [Z_CONST].
-        let e0 = eq_inner[Z_CONST];
-        comb[Z_CONST] += alpha * e0;
+    fn fold_side(&self, eq_inner: &[F128], left: bool) -> Vec<F128> {
+        if left {
+            fold_keccak_marginals::<true, false>(F128::ONE, eq_inner)
+        } else {
+            fold_keccak_marginals::<false, true>(F128::ZERO, eq_inner)
+        }
+    }
+}
+
+/// Compute `alpha * A + B` for batched lincheck, or a single unscaled marginal.
+fn fold_keccak_marginals<const A: bool, const B: bool>(
+    alpha: F128,
+    eq_inner: &[F128],
+) -> Vec<F128> {
+    assert_eq!(eq_inner.len(), K, "eq_inner length must equal n_cols = K");
+    let mut comb = vec![F128::ZERO; K];
+    let scale_a = |value| if B { alpha * value } else { value };
+
+    // ---- Row 0 (const): A = [Z_CONST], B = [Z_CONST].
+    let e0 = eq_inner[Z_CONST];
+    if A {
+        comb[Z_CONST] += scale_a(e0);
+    }
+    if B {
         comb[Z_CONST] += e0;
+    }
 
-        // ---- state_0 input self-loops: A = [row], B = [Z_CONST].
-        for j in 0..STATE_BITS {
-            let row = z_pos_state(0, j);
-            let e = eq_inner[row];
-            comb[row] += alpha * e;
+    // ---- state_0 input self-loops: A = [row], B = [Z_CONST].
+    for j in 0..STATE_BITS {
+        let row = z_pos_state(0, j);
+        let e = eq_inner[row];
+        if A {
+            comb[row] += scale_a(e);
+        }
+        if B {
             comb[Z_CONST] += e;
         }
+    }
 
-        // ---- state_24 pin rows: A = L_24[j], B = [Z_CONST].
-        let mut vec_pin: Vec<F128> = vec![F128::ZERO; STATE_BITS];
-        let mut sum_eq_pin = F128::ZERO;
-        for j in 0..STATE_BITS {
-            let row = z_pos_state(24, j);
-            let e = eq_inner[row];
+    // ---- state_24 pin rows: A = L_24[j], B = [Z_CONST].
+    let mut vec_pin = if A {
+        vec![F128::ZERO; STATE_BITS]
+    } else {
+        Vec::new()
+    };
+    let mut sum_eq_pin = F128::ZERO;
+    for j in 0..STATE_BITS {
+        let row = z_pos_state(24, j);
+        let e = eq_inner[row];
+        if A {
             vec_pin[j] = e;
+        }
+        if B {
             sum_eq_pin += e;
         }
+    }
+    if B {
         comb[Z_CONST] += sum_eq_pin; // B-side from pin's B = [Z_CONST]
+    }
 
-        // ---- t-AND rows: build per-round χ marginals on state_r positions.
-        let mut chi_a: Vec<Vec<F128>> = (0..N_T).map(|_| vec![F128::ZERO; STATE_BITS]).collect();
-        let mut chi_b: Vec<Vec<F128>> = (0..N_T).map(|_| vec![F128::ZERO; STATE_BITS]).collect();
-        let mut sum_eq_t = F128::ZERO;
+    // ---- t-AND rows: build per-round χ marginals on state_r positions.
+    let round_buffers = || (0..N_T).map(|_| vec![F128::ZERO; STATE_BITS]).collect();
+    let mut chi_a: Vec<Vec<F128>> = if A { round_buffers() } else { Vec::new() };
+    let mut chi_b: Vec<Vec<F128>> = if B { round_buffers() } else { Vec::new() };
+    let mut sum_eq_t = F128::ZERO;
 
-        for r in 0..N_T {
-            for zpos in 0..64 {
-                for y in 0..5 {
-                    for x in 0..5 {
-                        let row = z_pos_t(r, state_idx(x, y, zpos));
-                        let e = eq_inner[row];
+    for r in 0..N_T {
+        for zpos in 0..64 {
+            for y in 0..5 {
+                for x in 0..5 {
+                    let row = z_pos_t(r, state_idx(x, y, zpos));
+                    let e = eq_inner[row];
+                    if A {
                         sum_eq_t += e;
                         for &s in theta_rho_pi_preimage((x + 1) % 5, y, zpos).iter() {
                             chi_a[r][s] += e;
                         }
+                    }
+                    if B {
                         for &s in theta_rho_pi_preimage((x + 2) % 5, y, zpos).iter() {
                             chi_b[r][s] += e;
                         }
@@ -778,43 +1025,56 @@ impl LincheckCircuit for KeccakLincheckCircuit {
                 }
             }
         }
-        comb[Z_CONST] += alpha * sum_eq_t;
+    }
+    if A {
+        comb[Z_CONST] += scale_a(sum_eq_t);
+    }
 
-        // ---- Round-constant accumulation. After loop rc = RC_24.
-        let mut rc = [false; STATE_BITS];
-        let mut rc_a = F128::ZERO;
-        let mut rc_b = F128::ZERO;
-        for r in 0..N_T {
-            for s in 0..STATE_BITS {
-                if rc[s] {
+    // ---- Round-constant accumulation. After loop rc = RC_24.
+    let mut rc = [false; STATE_BITS];
+    let mut rc_a = F128::ZERO;
+    let mut rc_b = F128::ZERO;
+    for r in 0..N_T {
+        for s in 0..STATE_BITS {
+            if rc[s] {
+                if A {
                     rc_a += chi_a[r][s];
+                }
+                if B {
                     rc_b += chi_b[r][s];
                 }
             }
-            rc = apply_phi_bool(&rc);
-            for zpos in 0..64 {
-                if (ROUND_CONSTANTS[r] >> zpos) & 1 == 1 {
-                    let s = state_idx(0, 0, zpos);
-                    rc[s] ^= true;
-                }
+        }
+        rc = apply_phi_bool(&rc);
+        for zpos in 0..64 {
+            if (ROUND_CONSTANTS[r] >> zpos) & 1 == 1 {
+                let s = state_idx(0, 0, zpos);
+                rc[s] ^= true;
             }
         }
+    }
+    if A {
         let mut rc_pin = F128::ZERO;
         for s in 0..STATE_BITS {
             if rc[s] {
                 rc_pin += vec_pin[s];
             }
         }
-        comb[Z_CONST] += alpha * rc_a;
+        comb[Z_CONST] += scale_a(rc_a);
+        comb[Z_CONST] += scale_a(rc_pin);
+    }
+    if B {
         comb[Z_CONST] += rc_b;
-        comb[Z_CONST] += alpha * rc_pin;
+    }
 
+    let s0_base = state_u64_base(0);
+    if A {
         // ---- Transpose recurrence, A side. Starts at K^A_24 = vec_pin.
         // Step 1: scatter K^A_24 → t_23 col.
         let t23_base = t_u64_base(N_T - 1);
         for s in 0..STATE_BITS {
             let pos = (t23_base + s % N_LANES) * LANE_BITS + (s / N_LANES);
-            comb[pos] += alpha * vec_pin[s];
+            comb[pos] += scale_a(vec_pin[s]);
         }
         // Step 2: K^A_23 = φᵀ(K^A_24) ⊕ χ_{23,A}.
         let mut k_a = apply_phi_t(&vec_pin);
@@ -826,7 +1086,7 @@ impl LincheckCircuit for KeccakLincheckCircuit {
             let t_base = t_u64_base(r - 1);
             for s in 0..STATE_BITS {
                 let pos = (t_base + s % N_LANES) * LANE_BITS + (s / N_LANES);
-                comb[pos] += alpha * k_a[s];
+                comb[pos] += scale_a(k_a[s]);
             }
             let mut new_k = apply_phi_t(&k_a);
             for s in 0..STATE_BITS {
@@ -834,12 +1094,13 @@ impl LincheckCircuit for KeccakLincheckCircuit {
             }
             k_a = new_k;
         }
-        let s0_base = state_u64_base(0);
         for s in 0..STATE_BITS {
             let pos = (s0_base + s % N_LANES) * LANE_BITS + (s / N_LANES);
-            comb[pos] += alpha * k_a[s];
+            comb[pos] += scale_a(k_a[s]);
         }
+    }
 
+    if B {
         // ---- Transpose recurrence, B side. K^B_24 = 0, so K^B_23 = χ_{23,B}
         // — same starting point as `keccak`. Pin row doesn't contribute to
         // t_23 col on B side.
@@ -860,9 +1121,9 @@ impl LincheckCircuit for KeccakLincheckCircuit {
             let pos = (s0_base + s % N_LANES) * LANE_BITS + (s / N_LANES);
             comb[pos] += k_b[s];
         }
-
-        comb
     }
+
+    comb
 }
 
 // ---------------------------------------------------------------------------
@@ -1557,6 +1818,52 @@ mod tests {
     }
 
     #[test]
+    fn sparse_expansion_counts_without_materializing_matrices() {
+        assert_eq!(sparse_matrix_nonzeros(), [351_386_690, 323_228_900]);
+    }
+
+    #[test]
+    fn sparse_expansion_rows_match_walkers_on_one_hot_weights() {
+        let expansion = CompactMatrixExpansion::get();
+        let walker = KeccakLincheckCircuit;
+        let bit = state_idx(3, 4, 11);
+        let rows = [
+            Z_CONST,
+            z_pos_state(0, bit),
+            z_pos_state(24, bit),
+            z_pos_state(24, state_idx(0, 0, 63)),
+            z_pos_t(0, bit),
+            z_pos_t(1, state_idx(0, 0, 0)),
+            z_pos_t(7, bit),
+            z_pos_t(23, bit),
+            STATE_SIZE_BITS,
+            STATE24_BIT_BASE + STATE_SIZE_BITS,
+            Z_CONST + 1,
+            K - 1,
+        ];
+        let mut weights = vec![F128::ZERO; K];
+        let sample = F128::new(0xfab1_ba16, 0x6133_2377);
+        for row in rows {
+            weights[row] = sample;
+            for (left, form) in [true, false].into_iter().zip(expansion.rows(row)) {
+                let actual = expansion.materialize(form).unwrap();
+                let expected: Vec<_> = walker
+                    .fold_side(&weights, left)
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(column, weighted)| {
+                        assert!(weighted == F128::ZERO || weighted == sample);
+                        (weighted == sample).then_some(column)
+                    })
+                    .collect();
+                assert_eq!(actual.len(), expansion.nonzeros(form));
+                assert_eq!(actual, expected, "row {row}, left {left}");
+            }
+            weights[row] = F128::ZERO;
+        }
+    }
+
+    #[test]
     fn batch_major_partial_matches_scalar_and_zeroes_inactive_lanes() {
         let mut rng = Rng::new(0x5311_0c0a_c1e0);
         let states: Vec<_> = (0..16).map(|_| random_state(&mut rng)).collect();
@@ -1641,8 +1948,19 @@ mod tests {
                     })
             };
             let alpha = F128::new(rng.next_u64(), rng.next_u64());
-            let folded = KeccakLincheckCircuit.fold_alpha_batched(alpha, &eq);
+            let walker = KeccakLincheckCircuit;
+            let folded = walker.fold_alpha_batched(alpha, &eq);
             assert_eq!(dot(&z, &folded), alpha * dot(&a, &eq) + dot(&b, &eq));
+            let expected_b = walker.fold_alpha_batched(F128::ZERO, &eq);
+            let expected_ab = walker.fold_alpha_batched(F128::ONE, &eq);
+            let folded_a = walker.fold_side(&eq, true);
+            let folded_b = walker.fold_side(&eq, false);
+            assert_eq!(folded_b, expected_b);
+            for (a, (b, ab)) in folded_a.iter().zip(folded_b.iter().zip(&expected_ab)) {
+                assert_eq!(*a, *ab + *b);
+            }
+            assert_eq!(dot(&z, &folded_a), dot(&a, &eq));
+            assert_eq!(dot(&z, &folded_b), dot(&b, &eq));
         }
     }
 }

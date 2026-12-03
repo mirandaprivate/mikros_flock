@@ -10,6 +10,41 @@ use flock_transcript::challenger::Challenger;
 use rayon::prelude::*;
 use std::{mem::swap, time::Instant};
 
+pub(crate) struct FoldScratch<const N: usize> {
+    cur: [[Vec<F128>; 2]; N],
+    next: [[Vec<F128>; 2]; N],
+}
+
+impl<const N: usize> FoldScratch<N> {
+    fn allocate(capacity: usize, take: impl Fn(usize) -> Vec<F128>) -> Self {
+        let buffers = || std::array::from_fn(|_| std::array::from_fn(|_| take(capacity)));
+        Self {
+            cur: buffers(),
+            next: buffers(),
+        }
+    }
+
+    /// The final weighted layer needs the same fold capacity as the extension
+    /// GKR tree. Earlier weighted layers write smaller prefixes of these buffers.
+    pub(crate) fn for_tree(log_len: usize) -> Self {
+        Self::allocate(fold_capacity(log_len), flock_core::alloc_zeroed_vec)
+    }
+
+    fn recycle(self) {
+        for buffer in self.cur.into_iter().chain(self.next).flatten() {
+            flock_core::scratch::give_f128(buffer);
+        }
+    }
+}
+
+fn fold_capacity(log_len: usize) -> usize {
+    if log_len > 1 {
+        1 << (log_len - 2)
+    } else {
+        0
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Input<'a> {
     Interleaved(&'a [F128]),
@@ -37,6 +72,60 @@ impl Input<'_> {
         }
     }
 }
+
+#[derive(Clone, Copy)]
+struct ConstantTail {
+    start: usize,
+    a: F128,
+    b: F128,
+}
+
+impl ConstantTail {
+    fn detect(input: Input<'_>) -> Option<Self> {
+        let len = input.len();
+        if len < 1 << 16 {
+            return None;
+        }
+        let (a, b) = input.at(len - 1);
+        let count = match input {
+            Input::Interleaved(values) => values
+                .chunks_exact(2)
+                .rev()
+                .take_while(|value| value[0] == a && value[1] == b)
+                .count(),
+            Input::Separate(left, right) => left
+                .iter()
+                .zip(right)
+                .rev()
+                .take_while(|(l, r)| **l == a && **r == b)
+                .count(),
+            Input::Compact(_) => return None,
+        };
+        (count >= 1024).then_some(Self {
+            start: len - count,
+            a,
+            b,
+        })
+    }
+
+    fn folded(mut self) -> Self {
+        // Only a pair with both children in the tail remains constant.
+        self.start = self.start.div_ceil(2);
+        self
+    }
+
+    fn message<const RECOVER_ONE: bool>(self) -> [F128; 3] {
+        // The low equality tensor sums to one. A constant pair has equal
+        // endpoints and vanishing leading quadratic coefficient.
+        let product = self.a * self.b;
+        [
+            product,
+            if RECOVER_ONE { F128::ZERO } else { product },
+            F128::ZERO,
+        ]
+    }
+}
+
 fn eq(point: &[F128]) -> SplitEqGhash {
     SplitEqGhash::with_n_hi(point, point.len() / 2)
 }
@@ -59,7 +148,11 @@ impl DenseInput<'_> {
     }
 }
 #[inline(never)]
-fn compact_block_message(src: CompactLayer<'_>, start: usize, weights: &[F128]) -> [F128; 3] {
+fn compact_block_message<const RECOVER_ONE: bool>(
+    src: CompactLayer<'_>,
+    start: usize,
+    weights: &[F128],
+) -> [F128; 3] {
     let mut values = [F128::ZERO; 1024];
     let mut result = [F128::ZERO; 3];
     for (block, w) in weights.chunks(256).enumerate() {
@@ -67,19 +160,31 @@ fn compact_block_message(src: CompactLayer<'_>, start: usize, weights: &[F128]) 
         src.read(4 * (start + block * 256), out);
         result = add(
             result,
-            dense_block_message(DenseInput::Interleaved(out), 0, w),
+            dense_block_message::<RECOVER_ONE>(DenseInput::Interleaved(out), 0, w),
         );
     }
     result
 }
-fn block_message(input: Input<'_>, start: usize, weights: &[F128]) -> [F128; 3] {
+fn block_message<const RECOVER_ONE: bool>(
+    input: Input<'_>,
+    start: usize,
+    weights: &[F128],
+) -> [F128; 3] {
     match input {
-        Input::Interleaved(x) => dense_block_message(DenseInput::Interleaved(x), start, weights),
-        Input::Separate(a, b) => dense_block_message(DenseInput::Separate(a, b), start, weights),
-        Input::Compact(src) => compact_block_message(src, start, weights),
+        Input::Interleaved(x) => {
+            dense_block_message::<RECOVER_ONE>(DenseInput::Interleaved(x), start, weights)
+        }
+        Input::Separate(a, b) => {
+            dense_block_message::<RECOVER_ONE>(DenseInput::Separate(a, b), start, weights)
+        }
+        Input::Compact(src) => compact_block_message::<RECOVER_ONE>(src, start, weights),
     }
 }
-fn dense_block_message(input: DenseInput<'_>, start: usize, weights: &[F128]) -> [F128; 3] {
+fn dense_block_message<const RECOVER_ONE: bool>(
+    input: DenseInput<'_>,
+    start: usize,
+    weights: &[F128],
+) -> [F128; 3] {
     let mut sums = [F256Unreduced::ZERO; 3];
     #[allow(unused_mut)] // advanced by the cfg-gated four-lane kernel
     let mut cursor = 0;
@@ -106,7 +211,9 @@ fn dense_block_message(input: DenseInput<'_>, start: usize, weights: &[F128]) ->
                 let b1 = f128x4_set(hi[0].1, hi[1].1, hi[2].1, hi[3].1);
                 let w = f128x4_loadu(weights.as_ptr().add(cursor));
                 accum[0].mul_acc(ghash_mul_x4(a0, b0), w);
-                accum[1].mul_acc(ghash_mul_x4(a1, b1), w);
+                if !RECOVER_ONE {
+                    accum[1].mul_acc(ghash_mul_x4(a1, b1), w);
+                }
                 accum[2].mul_acc(
                     ghash_mul_x4(_mm512_xor_si512(a0, a1), _mm512_xor_si512(b0, b1)),
                     w,
@@ -121,17 +228,27 @@ fn dense_block_message(input: DenseInput<'_>, start: usize, weights: &[F128]) ->
     for (j, &weight) in weights.iter().enumerate().skip(cursor) {
         let (a0, b0) = input.at(2 * (start + j));
         let (a1, b1) = input.at(2 * (start + j) + 1);
-        let values = [a0 * b0, a1 * b1, (a0 + a1) * (b0 + b1)];
-        for k in 0..3 {
-            sums[k] ^= values[k].mul_unreduced(weight);
+        sums[0] ^= (a0 * b0).mul_unreduced(weight);
+        if !RECOVER_ONE {
+            sums[1] ^= (a1 * b1).mul_unreduced(weight);
         }
+        sums[2] ^= ((a0 + a1) * (b0 + b1)).mul_unreduced(weight);
     }
     sums.map(F256Unreduced::reduce)
 }
-fn message(input: Input<'_>, weights: &SplitEqGhash) -> [F128; 3] {
+fn message<const RECOVER_ONE: bool>(
+    input: Input<'_>,
+    weights: &SplitEqGhash,
+    tail: Option<ConstantTail>,
+) -> [F128; 3] {
     assert_eq!(input.len() / 2, weights.lo.len() * weights.hi.len());
     let compute = |hi: usize| {
-        block_message(input, hi * weights.lo.len(), &weights.lo).map(|x| x * weights.hi[hi])
+        let start = hi * weights.lo.len();
+        let block = match tail {
+            Some(tail) if 2 * start >= tail.start => tail.message::<RECOVER_ONE>(),
+            _ => block_message::<RECOVER_ONE>(input, start, &weights.lo),
+        };
+        block.map(|x| x * weights.hi[hi])
     };
     if input.len() < 1 << 15 {
         (0..weights.hi.len())
@@ -176,7 +293,8 @@ fn fold_message(
         assert_eq!(a.len(), chunk * weights.hi.len());
         let compute = |(hi, (a, b)): (usize, (&mut [F128], &mut [F128]))| {
             fold_block(input, hi * chunk, a, b, r);
-            block_message(Input::Separate(a, b), 0, &weights.lo).map(|x| x * weights.hi[hi])
+            block_message::<false>(Input::Separate(a, b), 0, &weights.lo)
+                .map(|x| x * weights.hi[hi])
         };
         let result = if input.len() < 1 << 15 {
             a.chunks_mut(chunk)
@@ -200,12 +318,13 @@ fn fold_message(
 
 /// The same work partition and outer equality factors as `fold_message`, with
 /// each block consuming folded values without rereading its output arrays.
-fn fold_message_register(
+fn fold_message_register<const RECOVER_ONE: bool>(
     input: Input<'_>,
     a: &mut [F128],
     b: &mut [F128],
     r: F128,
     next: Option<&SplitEqGhash>,
+    tail: Option<ConstantTail>,
 ) -> Option<[F128; 3]> {
     assert_eq!(input.len() / 2, a.len());
     assert_eq!(a.len(), b.len());
@@ -215,8 +334,16 @@ fn fold_message_register(
     let chunk = 2 * weights.lo.len();
     assert_eq!(a.len(), chunk * weights.hi.len());
     let compute = |(hi, (a, b)): (usize, (&mut [F128], &mut [F128]))| {
-        fold_message_register_block(input, hi * chunk, a, b, r, &weights.lo)
-            .map(|x| x * weights.hi[hi])
+        let start = hi * chunk;
+        let block = match tail {
+            Some(tail) if 2 * start >= tail.start => {
+                a.fill(tail.a);
+                b.fill(tail.b);
+                tail.message::<RECOVER_ONE>()
+            }
+            _ => fold_message_register_block::<RECOVER_ONE>(input, start, a, b, r, &weights.lo),
+        };
+        block.map(|x| x * weights.hi[hi])
     };
     Some(if input.len() < 1 << 15 {
         a.chunks_mut(chunk)
@@ -233,7 +360,7 @@ fn fold_message_register(
     })
 }
 
-fn fold_message_register_block(
+fn fold_message_register_block<const RECOVER_ONE: bool>(
     input: Input<'_>,
     base: usize,
     a: &mut [F128],
@@ -256,7 +383,7 @@ fn fold_message_register_block(
     // SAFETY: the feature gate covers the complete GHASH/fold backend. Slice
     // bounds and exclusive output borrows are preserved by native::block.
     unsafe {
-        native::block(input, base, a, b, r, weights)
+        native::block::<RECOVER_ONE>(input, base, a, b, r, weights)
     }
     #[cfg(not(all(
         target_arch = "x86_64",
@@ -268,7 +395,7 @@ fn fold_message_register_block(
     )))]
     {
         fold_block(input, base, a, b, r);
-        dense_block_message(DenseInput::Separate(a, b), 0, weights)
+        dense_block_message::<RECOVER_ONE>(DenseInput::Separate(a, b), 0, weights)
     }
 }
 
@@ -334,7 +461,7 @@ mod native {
     /// and B and two outputs of each. INTERLEAVED is compile-time dispatch.
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq,pclmulqdq,sse4.1")]
-    unsafe fn dense<const INTERLEAVED: bool>(
+    unsafe fn dense<const INTERLEAVED: bool, const RECOVER_ONE: bool>(
         source_a: &[F128],
         source_b: &[F128],
         a: &mut [F128],
@@ -384,7 +511,9 @@ mod native {
                 let (b0, b1) = separate(bl, bh);
                 let weight = f128x4_loadu(weights.as_ptr().add(cursor));
                 zero.mul_acc(ghash_mul_x4(a0, b0), weight);
-                one.mul_acc(ghash_mul_x4(a1, b1), weight);
+                if !RECOVER_ONE {
+                    one.mul_acc(ghash_mul_x4(a1, b1), weight);
+                }
                 infinity.mul_acc(
                     ghash_mul_x4(_mm512_xor_si512(a0, a1), _mm512_xor_si512(b0, b1)),
                     weight,
@@ -415,21 +544,18 @@ mod native {
                 a[2 * j + 1] = a1;
                 b[2 * j] = b0;
                 b[2 * j + 1] = b1;
-                for (sum, product) in
-                    accum
-                        .tail
-                        .iter_mut()
-                        .zip([a0 * b0, a1 * b1, (a0 + a1) * (b0 + b1)])
-                {
-                    *sum ^= product.mul_unreduced(weight);
+                accum.tail[0] ^= (a0 * b0).mul_unreduced(weight);
+                if !RECOVER_ONE {
+                    accum.tail[1] ^= (a1 * b1).mul_unreduced(weight);
                 }
+                accum.tail[2] ^= ((a0 + a1) * (b0 + b1)).mul_unreduced(weight);
             }
         }
     }
 
     #[inline(never)]
     #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq,pclmulqdq,sse4.1")]
-    pub(super) unsafe fn block(
+    pub(super) unsafe fn block<const RECOVER_ONE: bool>(
         input: Input<'_>,
         base: usize,
         a: &mut [F128],
@@ -445,7 +571,7 @@ mod native {
                 tail: [F256Unreduced::ZERO; 3],
             };
             match input {
-                Input::Separate(x, y) => dense::<false>(
+                Input::Separate(x, y) => dense::<false, RECOVER_ONE>(
                     &x[2 * base..2 * (base + a.len())],
                     &y[2 * base..2 * (base + b.len())],
                     a,
@@ -454,7 +580,7 @@ mod native {
                     weights,
                     &mut accum,
                 ),
-                Input::Interleaved(x) => dense::<true>(
+                Input::Interleaved(x) => dense::<true, RECOVER_ONE>(
                     &x[4 * base..4 * (base + a.len())],
                     &[],
                     a,
@@ -473,14 +599,20 @@ mod native {
                     {
                         let decoded = &mut values[..4 * a.len()];
                         src.read(4 * (base + block * 256), decoded);
-                        dense::<true>(decoded, &[], a, b, r, w, &mut accum);
+                        dense::<true, RECOVER_ONE>(decoded, &[], a, b, r, w, &mut accum);
                     }
                 }
             }
             // Keep reduction outside both the dense loop and the compact
             // decode loop. The nine wide lanes may cross a decode call through
             // memory; inner-loop register residency needs assembly validation.
-            std::array::from_fn(|k| (accum.tail[k] ^ accum.wide[k].fold()).reduce())
+            std::array::from_fn(|k| {
+                if RECOVER_ONE && k == 1 {
+                    F128::ZERO
+                } else {
+                    (accum.tail[k] ^ accum.wide[k].fold()).reduce()
+                }
+            })
         }
     }
 }
@@ -493,6 +625,23 @@ fn cubic(core: [F128; 3], parent: F128, prefix: F128) -> [F128; 3] {
         prefix * ginf,
     ]
 }
+fn cubic_from_claim(
+    [s0, _, sinfinity]: [F128; 3],
+    parent: F128,
+    prefix: F128,
+    claim: F128,
+    parent_inverse: F128,
+) -> [F128; 3] {
+    // claim = prefix * ((1 + parent) * s0 + parent * s1).
+    // Thus prefix * (s0 + s1) = (claim + prefix * s0) / parent.
+    let constant = prefix * s0;
+    let highest = prefix * sinfinity;
+    [
+        (F128::ONE + parent) * constant,
+        parent * highest + (claim + constant) * parent_inverse,
+        highest,
+    ]
+}
 fn evaluate([g0, g2, g3]: [F128; 3], claim: F128, t: F128) -> F128 {
     g0 + t * (claim + g2 + g3 + t * (g2 + t * g3))
 }
@@ -503,7 +652,7 @@ pub(crate) fn prove<C: Challenger>(
     p: &mut Timings,
     stream: bool,
 ) -> (TreeProof, LeafClaim) {
-    let ([proof], [claim]) = prove_impl::<false, 1, C>([tree], c, p, stream, true);
+    let ([proof], [claim]) = prove_impl::<false, 1, C>([tree], c, p, stream, true, false, None);
     (proof, claim)
 }
 
@@ -513,7 +662,7 @@ pub(crate) fn prove_register<C: Challenger>(
     p: &mut Timings,
     stream: bool,
 ) -> (TreeProof, LeafClaim) {
-    let ([proof], [claim]) = prove_impl::<true, 1, C>([tree], c, p, stream, true);
+    let ([proof], [claim]) = prove_impl::<true, 1, C>([tree], c, p, stream, true, false, None);
     (proof, claim)
 }
 
@@ -529,21 +678,27 @@ pub(crate) fn prove_pair<C: Challenger>(
     register: bool,
 ) -> ([TreeProof; 2], [LeafClaim; 2]) {
     if register {
-        prove_impl::<true, 2, C>([left, right], c, p, stream, true)
+        prove_impl::<true, 2, C>([left, right], c, p, stream, true, false, None)
     } else {
-        prove_impl::<false, 2, C>([left, right], c, p, stream, true)
+        prove_impl::<false, 2, C>([left, right], c, p, stream, true, false, None)
     }
 }
 
-/// Identical messages and folding kernels; release checked-out scratch rather
-/// than retaining it after the tree phase of a consuming packed proof.
+/// Identical messages and folding kernels with no return to the global scratch
+/// pool. The caller may supply its own workspace for reuse by later stages.
 pub(crate) fn prove_pair_bounded<C: Challenger>(
     left: &mut impl Tree,
     right: &mut impl Tree,
     c: &mut C,
     p: &mut Timings,
+    scratch: Option<&mut FoldScratch<2>>,
 ) -> ([TreeProof; 2], [LeafClaim; 2]) {
-    prove_impl::<true, 2, C>([left, right], c, p, true, false)
+    let recover_one = cfg!(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ));
+    prove_impl::<true, 2, C>([left, right], c, p, true, false, recover_one, scratch)
 }
 
 fn prove_impl<const REGISTER_FOLD: bool, const N: usize, C: Challenger>(
@@ -552,24 +707,26 @@ fn prove_impl<const REGISTER_FOLD: bool, const N: usize, C: Challenger>(
     p: &mut Timings,
     stream: bool,
     recycle: bool,
+    recover_one: bool,
+    scratch: Option<&mut FoldScratch<N>>,
 ) -> ([TreeProof; N], [LeafClaim; N]) {
     let log_len = trees[0].log_len();
     assert!(trees.iter().all(|tree| tree.log_len() == log_len));
+    let reduce_tail = REGISTER_FOLD && !recycle;
     let mut point = Vec::new();
     let mut claims = std::array::from_fn::<_, N, _>(|j| trees[j].root());
     let mut layers = std::array::from_fn::<_, N, _>(|_| Vec::with_capacity(log_len));
-    let capacity = if log_len > 1 { 1 << (log_len - 2) } else { 0 };
-    // Reuse Flock's scratch pool. Only the prefixes written by fold_message
+    let capacity = fold_capacity(log_len);
+    // Only the prefixes written by fold_message
     // are ever read; untouched capacity is never inspected.
     let t = Instant::now();
     // Each tree owns its fold buffers. Compact layers remain borrowed; no
     // source, coefficient, or whole-tree copy is needed for synchronization.
-    let mut cur = std::array::from_fn::<_, N, _>(|_| {
-        std::array::from_fn::<_, 2, _>(|_| flock_core::scratch::take_f128(capacity))
-    });
-    let mut next = std::array::from_fn::<_, N, _>(|_| {
-        std::array::from_fn::<_, 2, _>(|_| flock_core::scratch::take_f128(capacity))
-    });
+    let mut local = None;
+    let FoldScratch { cur, next } = match scratch {
+        Some(workspace) => workspace,
+        None => local.insert(FoldScratch::allocate(capacity, flock_core::scratch::take_f128)),
+    };
     p.scratch_setup_ms += elapsed(t);
     for level in (0..log_len).rev() {
         let t = Instant::now();
@@ -582,18 +739,28 @@ fn prove_impl<const REGISTER_FOLD: bool, const N: usize, C: Challenger>(
             Some(view) => Input::Compact(view),
             None => Input::Interleaved(children[j].as_ref().unwrap()),
         });
+        let mut tails =
+            inputs.map(|input| reduce_tail.then(|| ConstantTail::detect(input)).flatten());
         p.layer_materialize_ms += elapsed(t);
         let k = point.len();
         let h = 1usize << k;
         let mut rounds = std::array::from_fn::<_, N, _>(|_| Vec::with_capacity(k));
         let mut q = Vec::with_capacity(k);
         let mut prefix = F128::ONE;
+        let inverses = recovery_inverses(&point, REGISTER_FOLD && recover_one);
+        let mut parent_inverse = inverses.first().copied().unwrap_or(F128::ZERO);
         let mut pending = if k > 0 {
             let t = Instant::now();
             let w = eq(&point[1..]);
             p.equality_ms += elapsed(t);
             let t = Instant::now();
-            let v = inputs.map(|input| Some(message(input, &w)));
+            let v = std::array::from_fn(|j| {
+                Some(if parent_inverse.is_zero() {
+                    message::<false>(inputs[j], &w, tails[j])
+                } else {
+                    message::<true>(inputs[j], &w, tails[j])
+                })
+            });
             p.messages_ms += elapsed(t);
             v
         } else {
@@ -602,7 +769,12 @@ fn prove_impl<const REGISTER_FOLD: bool, const N: usize, C: Challenger>(
         let mut len = 0;
         for i in 0..k {
             let messages = std::array::from_fn::<_, N, _>(|j| {
-                cubic(pending[j].take().unwrap(), point[i], prefix)
+                let core = pending[j].take().unwrap();
+                if parent_inverse.is_zero() {
+                    cubic(core, point[i], prefix)
+                } else {
+                    cubic_from_claim(core, point[i], prefix, claims[j], parent_inverse)
+                }
             });
             for g in &messages {
                 c.observe_f128_slice(g);
@@ -614,25 +786,29 @@ fn prove_impl<const REGISTER_FOLD: bool, const N: usize, C: Challenger>(
             }
             q.push(r);
             prefix *= F128::ONE + point[i] + r;
+            parent_inverse = if prefix.is_zero() {
+                F128::ZERO
+            } else {
+                inverses.get(i + 1).copied().unwrap_or(F128::ZERO)
+            };
             let t = Instant::now();
             let w = (i + 1 < k).then(|| eq(&point[i + 2..]));
             p.equality_ms += elapsed(t);
             let t = Instant::now();
+            let fold = |input, a: &mut [F128], b: &mut [F128], tail| {
+                if !REGISTER_FOLD {
+                    fold_message(input, a, b, r, w.as_ref())
+                } else if parent_inverse.is_zero() {
+                    fold_message_register::<false>(input, a, b, r, w.as_ref(), tail)
+                } else {
+                    fold_message_register::<true>(input, a, b, r, w.as_ref(), tail)
+                }
+            };
             if i == 0 {
                 len = h / 2;
                 for j in 0..N {
                     let [a, b] = &mut cur[j];
-                    pending[j] = if REGISTER_FOLD {
-                        fold_message_register(
-                            inputs[j],
-                            &mut a[..len],
-                            &mut b[..len],
-                            r,
-                            w.as_ref(),
-                        )
-                    } else {
-                        fold_message(inputs[j], &mut a[..len], &mut b[..len], r, w.as_ref())
-                    };
+                    pending[j] = fold(inputs[j], &mut a[..len], &mut b[..len], tails[j]);
                 }
             } else {
                 let old_len = len;
@@ -640,14 +816,11 @@ fn prove_impl<const REGISTER_FOLD: bool, const N: usize, C: Challenger>(
                 for j in 0..N {
                     let input = Input::Separate(&cur[j][0][..old_len], &cur[j][1][..old_len]);
                     let [a, b] = &mut next[j];
-                    pending[j] = if REGISTER_FOLD {
-                        fold_message_register(input, &mut a[..len], &mut b[..len], r, w.as_ref())
-                    } else {
-                        fold_message(input, &mut a[..len], &mut b[..len], r, w.as_ref())
-                    };
+                    pending[j] = fold(input, &mut a[..len], &mut b[..len], tails[j]);
                 }
-                swap(&mut cur, &mut next);
+                swap(cur, next);
             }
+            tails = tails.map(|tail| tail.map(ConstantTail::folded));
             p.fold_and_message_ms += elapsed(t);
         }
         let boundaries = std::array::from_fn::<_, N, _>(|j| {
@@ -683,10 +856,8 @@ fn prove_impl<const REGISTER_FOLD: bool, const N: usize, C: Challenger>(
         }
         p.layer_release_ms += elapsed(t);
     }
-    for buffer in cur.into_iter().chain(next).flatten() {
-        if recycle {
-            flock_core::scratch::give_f128(buffer);
-        }
+    if let Some(workspace) = local.filter(|_| recycle) {
+        workspace.recycle();
     }
     (
         layers.map(|layers| TreeProof { layers }),
@@ -708,131 +879,202 @@ pub(crate) fn prove_weighted_pair<C: Challenger>(
     c: &mut C,
     p: &mut Timings,
 ) -> ([LayerProof; 2], Vec<F128>, [F128; 2]) {
-    prove_weighted_pair_with_recycling(a, b, point, claims, c, p, true)
+    prove_weighted(a, b, point, claims, c, p, true, true, None)
 }
 
-pub(crate) fn prove_weighted_pair_with_recycling<C: Challenger>(
+pub(crate) fn prove_weighted_pair_bounded<C: Challenger>(
     a: [&[F128]; 2],
     b: [&[F128]; 2],
     point: &[F128],
-    mut claims: [F128; 2],
+    claims: [F128; 2],
+    c: &mut C,
+    p: &mut Timings,
+    scratch: Option<&mut FoldScratch<2>>,
+) -> ([LayerProof; 2], Vec<F128>, [F128; 2]) {
+    prove_weighted(a, b, point, claims, c, p, false, true, scratch)
+}
+
+#[cfg(test)]
+pub(crate) fn prove_weighted_single<C: Challenger>(
+    a: &[F128],
+    b: &[F128],
+    point: &[F128],
+    claim: F128,
+    c: &mut C,
+    p: &mut Timings,
+) -> (LayerProof, Vec<F128>, F128) {
+    let ([proof], next_point, [value]) =
+        prove_weighted([a], [b], point, [claim], c, p, true, true, None);
+    (proof, next_point, value)
+}
+
+fn recovery_inverses(point: &[F128], enabled: bool) -> Vec<F128> {
+    const MIN_ROUND_LOG: usize = 8;
+    if !enabled || point.len() < MIN_ROUND_LOG {
+        return Vec::new();
+    }
+    let eligible = &point[..point.len() - MIN_ROUND_LOG + 1];
+    let mut inverses = vec![F128::ZERO; eligible.len()];
+    let mut product = F128::ONE;
+    for (&coordinate, prefix) in eligible.iter().zip(&mut inverses) {
+        if !coordinate.is_zero() {
+            *prefix = product;
+            product *= coordinate;
+        }
+    }
+    // A single inversion is shared by all eligible rounds and both sides.
+    let mut inverse = if product == F128::ONE {
+        product
+    } else {
+        product.inv()
+    };
+    for (&coordinate, prefix) in eligible.iter().zip(&mut inverses).rev() {
+        if !coordinate.is_zero() {
+            *prefix *= inverse;
+            inverse *= coordinate;
+        }
+    }
+    inverses
+}
+
+fn prove_weighted<const N: usize, C: Challenger>(
+    a: [&[F128]; N],
+    b: [&[F128]; N],
+    point: &[F128],
+    mut claims: [F128; N],
     c: &mut C,
     p: &mut Timings,
     recycle: bool,
-) -> ([LayerProof; 2], Vec<F128>, [F128; 2]) {
+    recover_one: bool,
+    scratch: Option<&mut FoldScratch<N>>,
+) -> ([LayerProof; N], Vec<F128>, [F128; N]) {
     let h = 1usize << point.len();
     assert!(a.iter().chain(&b).all(|x| x.len() == h));
-    let inputs = std::array::from_fn::<_, 2, _>(|j| Input::Separate(a[j], b[j]));
+    let inputs = std::array::from_fn::<_, N, _>(|j| Input::Separate(a[j], b[j]));
+    let mut tails = inputs.map(ConstantTail::detect);
     let capacity = h / 2;
     let start = Instant::now();
-    let mut cur = std::array::from_fn::<_, 2, _>(|_| {
-        std::array::from_fn::<_, 2, _>(|_| flock_core::scratch::take_f128(capacity))
-    });
-    let mut next = std::array::from_fn::<_, 2, _>(|_| {
-        std::array::from_fn::<_, 2, _>(|_| flock_core::scratch::take_f128(capacity))
-    });
+    let mut local = None;
+    let FoldScratch { cur, next } = match scratch {
+        Some(workspace) => workspace,
+        None => local.insert(FoldScratch::allocate(capacity, flock_core::scratch::take_f128)),
+    };
     p.scratch_setup_ms += elapsed(start);
-    let mut rounds = [
-        Vec::with_capacity(point.len()),
-        Vec::with_capacity(point.len()),
-    ];
+    let mut rounds = std::array::from_fn::<_, N, _>(|_| Vec::with_capacity(point.len()));
     let mut q = Vec::with_capacity(point.len() + 1);
     let mut prefix = F128::ONE;
+    let inverses = recovery_inverses(point, recover_one);
+    let mut parent_inverse = inverses.first().copied().unwrap_or(F128::ZERO);
     let mut pending = if !point.is_empty() {
         let start = Instant::now();
         let weights = eq(&point[1..]);
         p.equality_ms += elapsed(start);
         let start = Instant::now();
-        let messages = inputs.map(|x| Some(message(x, &weights)));
+        let messages = std::array::from_fn(|j| {
+            Some(if parent_inverse.is_zero() {
+                message::<false>(inputs[j], &weights, tails[j])
+            } else {
+                message::<true>(inputs[j], &weights, tails[j])
+            })
+        });
         p.messages_ms += elapsed(start);
         messages
     } else {
-        [None; 2]
+        [None; N]
     };
     let mut len = 0;
     for i in 0..point.len() {
-        let messages =
-            std::array::from_fn::<_, 2, _>(|j| cubic(pending[j].take().unwrap(), point[i], prefix));
+        let messages = std::array::from_fn::<_, N, _>(|j| {
+            let core = pending[j].take().unwrap();
+            if parent_inverse.is_zero() {
+                cubic(core, point[i], prefix)
+            } else {
+                cubic_from_claim(core, point[i], prefix, claims[j], parent_inverse)
+            }
+        });
         for message in &messages {
             c.observe_f128_slice(message);
         }
         let r = c.sample_f128();
         q.push(r);
-        for j in 0..2 {
+        for j in 0..N {
             claims[j] = evaluate(messages[j], claims[j], r);
             rounds[j].push(messages[j]);
         }
         prefix *= F128::ONE + point[i] + r;
+        parent_inverse = if prefix.is_zero() {
+            F128::ZERO
+        } else {
+            inverses.get(i + 1).copied().unwrap_or(F128::ZERO)
+        };
+        let fold_weighted = if parent_inverse.is_zero() {
+            fold_message_register::<false>
+        } else {
+            fold_message_register::<true>
+        };
         let start = Instant::now();
         let weights = (i + 1 < point.len()).then(|| eq(&point[i + 2..]));
         p.equality_ms += elapsed(start);
         let start = Instant::now();
         if i == 0 {
             len = h / 2;
-            for j in 0..2 {
+            for j in 0..N {
                 let [out_a, out_b] = &mut cur[j];
-                pending[j] = fold_message_register(
+                pending[j] = fold_weighted(
                     inputs[j],
                     &mut out_a[..len],
                     &mut out_b[..len],
                     r,
                     weights.as_ref(),
+                    tails[j],
                 );
             }
         } else {
             let old = len;
             len /= 2;
-            for j in 0..2 {
+            for j in 0..N {
                 let input = Input::Separate(&cur[j][0][..old], &cur[j][1][..old]);
                 let [out_a, out_b] = &mut next[j];
-                pending[j] = fold_message_register(
+                pending[j] = fold_weighted(
                     input,
                     &mut out_a[..len],
                     &mut out_b[..len],
                     r,
                     weights.as_ref(),
+                    tails[j],
                 );
             }
-            swap(&mut cur, &mut next);
+            swap(cur, next);
         }
+        tails = tails.map(|tail| tail.map(ConstantTail::folded));
         p.fold_and_message_ms += elapsed(start);
     }
-    let boundary = std::array::from_fn::<_, 2, _>(|j| {
+    let boundary = std::array::from_fn::<_, N, _>(|j| {
         if point.is_empty() {
             inputs[j].at(0)
         } else {
             (cur[j][0][0], cur[j][1][0])
         }
     });
-    for j in 0..2 {
+    for j in 0..N {
         debug_assert_eq!(claims[j], prefix * boundary[j].0 * boundary[j].1);
         c.observe_f128_slice(&[boundary[j].0, boundary[j].1]);
     }
     let rho = c.sample_f128();
-    for j in 0..2 {
+    for j in 0..N {
         claims[j] = boundary[j].0 + rho * (boundary[j].0 + boundary[j].1);
     }
     q.insert(0, rho);
-    for buffer in cur.into_iter().chain(next).flatten() {
-        if recycle {
-            flock_core::scratch::give_f128(buffer);
-        }
+    if let Some(workspace) = local.filter(|_| recycle) {
+        workspace.recycle();
     }
-    (
-        rounds
-            .into_iter()
-            .enumerate()
-            .map(|(j, rounds)| LayerProof {
-                rounds,
-                left: boundary[j].0,
-                right: boundary[j].1,
-            })
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap(),
-        q,
-        claims,
-    )
+    let mut rounds = rounds.into_iter();
+    let layers = boundary.map(|(left, right)| LayerProof {
+        rounds: rounds.next().unwrap(),
+        left,
+        right,
+    });
+    (layers, q, claims)
 }
 
 #[cfg(test)]
@@ -880,7 +1122,7 @@ mod tests {
         let canary = value(9987);
         let mut actual_a = vec![canary; 2 * count + 2];
         let mut actual_b = vec![canary; 2 * count + 2];
-        let actual = fold_message_register_block(
+        let actual = fold_message_register_block::<false>(
             input,
             base,
             &mut actual_a[1..1 + 2 * count],
@@ -897,13 +1139,29 @@ mod tests {
         assert_eq!([actual_a[0], actual_a[2 * count + 1]], [canary; 2]);
         assert_eq!([actual_b[0], actual_b[2 * count + 1]], [canary; 2]);
 
+        actual_a.fill(canary);
+        actual_b.fill(canary);
+        let recovered = fold_message_register_block::<true>(
+            input,
+            base,
+            &mut actual_a[1..1 + 2 * count],
+            &mut actual_b[1..1 + 2 * count],
+            challenge,
+            &weights,
+        );
+        assert_eq!(recovered, [expected[0], F128::ZERO, expected[2]]);
+        assert_eq!(&actual_a[1..1 + 2 * count], expected_a);
+        assert_eq!(&actual_b[1..1 + 2 * count], expected_b);
+        assert_eq!([actual_a[0], actual_a[2 * count + 1]], [canary; 2]);
+        assert_eq!([actual_b[0], actual_b[2 * count + 1]], [canary; 2]);
+
         let mut old_a = vec![canary; 2 * count];
         let mut old_b = vec![canary; 2 * count];
         fold_block(input, base, &mut old_a, &mut old_b, challenge);
         assert_eq!(old_a, expected_a);
         assert_eq!(old_b, expected_b);
         assert_eq!(
-            dense_block_message(DenseInput::Separate(&old_a, &old_b), 0, &weights),
+            dense_block_message::<false>(DenseInput::Separate(&old_a, &old_b), 0, &weights),
             expected
         );
     }
@@ -988,7 +1246,14 @@ mod tests {
                                 let mut a = vec![F128::ONE; len / 2];
                                 let mut b = vec![F128::ONE; len / 2];
                                 assert_eq!(
-                                    fold_message_register(input, &mut a, &mut b, value(1949), next),
+                                    fold_message_register::<false>(
+                                        input,
+                                        &mut a,
+                                        &mut b,
+                                        value(1949),
+                                        next,
+                                        None,
+                                    ),
                                     expected
                                 );
                                 assert_eq!(a, expected_a);
@@ -998,5 +1263,235 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn constant_tail_matches_dense_with_unaligned_prefix() {
+        let len = 1 << 16;
+        let boundary = 3 * len / 4 + 1;
+        let constant_a = value(17);
+        let constant_b = value(19);
+        let mut source_a = vec![constant_a; len];
+        let mut source_b = vec![constant_b; len];
+        for i in 0..boundary {
+            source_a[i] = value(i + 300);
+            source_b[i] = value(i + 89000);
+        }
+        let input = Input::Separate(&source_a, &source_b);
+        let tail = ConstantTail::detect(input).unwrap();
+        assert_eq!(tail.start, boundary);
+        assert_eq!(tail.folded().start, boundary.div_ceil(2));
+        let point: Vec<_> = (0..len.ilog2() as usize - 1)
+            .map(|i| value(461 + i))
+            .collect();
+        let weights = eq(&point);
+        assert_eq!(
+            message::<false>(input, &weights, Some(tail)),
+            message::<false>(input, &weights, None)
+        );
+        assert_eq!(
+            message::<true>(input, &weights, Some(tail)),
+            message::<true>(input, &weights, None)
+        );
+        let next = eq(&point[1..]);
+        let (mut a, mut b) = (vec![F128::ZERO; len / 2], vec![F128::ZERO; len / 2]);
+        let (mut expected_a, mut expected_b) = (a.clone(), b.clone());
+        let r = value(94);
+        let actual =
+            fold_message_register::<true>(input, &mut a, &mut b, r, Some(&next), Some(tail));
+        let expected = fold_message_register::<true>(
+            input,
+            &mut expected_a,
+            &mut expected_b,
+            r,
+            Some(&next),
+            None,
+        );
+        assert_eq!((a, b, actual), (expected_a, expected_b, expected));
+    }
+
+    #[test]
+    fn packed_weighted_recovery_preserves_proof_and_transcript() {
+        use crate::claims::row_weight;
+        use flock_transcript::challenger::FsChallenger;
+
+        #[derive(Clone)]
+        struct FirstChallenge {
+            inner: FsChallenger,
+            first: Option<F128>,
+        }
+
+        impl Challenger for FirstChallenge {
+            fn fork_from_seed(&self, seed: [F128; 2], label: &'static [u8]) -> Self {
+                Self {
+                    inner: self.inner.fork_from_seed(seed, label),
+                    first: None,
+                }
+            }
+
+            fn observe_f128(&mut self, value: F128) {
+                self.inner.observe_f128(value);
+            }
+
+            fn sample_f128(&mut self) -> F128 {
+                let next = self.inner.sample_f128();
+                self.first.take().unwrap_or(next)
+            }
+        }
+
+        let log_rows = 11;
+        let size = 1 << log_rows;
+        let a: [Vec<F128>; 2] = [113, 651].map(|seed| (0..size).map(|i| value(i + seed)).collect());
+        let b: [Vec<F128>; 2] =
+            [3179, 833].map(|seed| (0..size).map(|i| value(i + seed)).collect());
+        let random_point: Vec<_> = (0..log_rows).map(|i| value(i + 1018)).collect();
+        let boolean_point: Vec<_> = (0..log_rows)
+            .map(|i| if i % 2 == 0 { F128::ONE } else { F128::ZERO })
+            .collect();
+        for (point, first) in [
+            (&random_point, None),
+            (&boolean_point, None),
+            (&random_point, Some(F128::ONE + random_point[0])),
+        ] {
+            let claims = std::array::from_fn(|j| {
+                (0..size).fold(F128::ZERO, |sum, i| {
+                    sum + row_weight(point, i) * a[j][i] * b[j][i]
+                })
+            });
+            let mut original = FirstChallenge {
+                inner: FsChallenger::new(b"packed-weighted-recovery"),
+                first,
+            };
+            let mut recovered = original.clone();
+            let sources_a = a.each_ref().map(Vec::as_slice);
+            let sources_b = b.each_ref().map(Vec::as_slice);
+            let complete = prove_weighted(
+                sources_a,
+                sources_b,
+                point,
+                claims,
+                &mut original,
+                &mut Timings::default(),
+                true,
+                false,
+                None,
+            );
+            let optimized = prove_weighted(
+                sources_a,
+                sources_b,
+                point,
+                claims,
+                &mut recovered,
+                &mut Timings::default(),
+                false,
+                true,
+                Some(&mut FoldScratch::for_tree(point.len() + 1)),
+            );
+            assert_eq!(complete, optimized);
+            assert_eq!(original.sample_f128(), recovered.sample_f128());
+        }
+    }
+
+    #[test]
+    fn bounded_extension_recovery_preserves_proof_and_transcript() {
+        use flock_transcript::challenger::FsChallenger;
+
+        #[derive(Clone)]
+        struct Scripted {
+            inner: FsChallenger,
+            sample: usize,
+            previous: F128,
+        }
+
+        impl Challenger for Scripted {
+            fn fork_from_seed(&self, seed: [F128; 2], label: &'static [u8]) -> Self {
+                Self {
+                    inner: self.inner.fork_from_seed(seed, label),
+                    sample: 0,
+                    previous: F128::ZERO,
+                }
+            }
+
+            fn observe_f128(&mut self, value: F128) {
+                self.inner.observe_f128(value);
+            }
+
+            fn sample_f128(&mut self) -> F128 {
+                let next = self.inner.sample_f128();
+                // The final sample at layer k=7 is the first parent
+                // coordinate at k=8. The first round sample at k=9 forces a
+                // zero equality prefix before its second eligible round.
+                let next = match self.sample {
+                    35 => F128::ZERO,
+                    45 => F128::ONE + self.previous,
+                    _ => next,
+                };
+                self.previous = next;
+                self.sample += 1;
+                next
+            }
+        }
+
+        const LOG_LEN: usize = 11;
+        let sources: [Vec<F128>; 2] =
+            [81, 1899].map(|seed| (0..1 << LOG_LEN).map(|i| value(i + seed)).collect());
+        let trees = || {
+            sources.each_ref().map(|source| {
+                crate::packed::dense_extension_tree(
+                    source,
+                    source.len(),
+                    value(1471),
+                    &mut Timings::default(),
+                )
+            })
+        };
+        let mut complete = Scripted {
+            inner: FsChallenger::new(b"packed-extension-recovery"),
+            sample: 0,
+            previous: F128::ZERO,
+        };
+        let mut recovered = complete.clone();
+        let mut non_register = complete.clone();
+        let mut verifier = complete.clone();
+        let mut reference_trees = trees();
+        let roots = reference_trees.each_ref().map(Tree::root);
+        let expected = prove_impl::<true, 2, _>(
+            reference_trees.each_mut().map(|tree| tree as &mut dyn Tree),
+            &mut complete,
+            &mut Timings::default(),
+            true,
+            false,
+            false,
+            None,
+        );
+        let optimized = prove_impl::<true, 2, _>(
+            trees().each_mut().map(|tree| tree as &mut dyn Tree),
+            &mut recovered,
+            &mut Timings::default(),
+            true,
+            false,
+            true,
+            Some(&mut FoldScratch::for_tree(LOG_LEN)),
+        );
+        let fallback = prove_impl::<false, 2, _>(
+            trees().each_mut().map(|tree| tree as &mut dyn Tree),
+            &mut non_register,
+            &mut Timings::default(),
+            true,
+            false,
+            true,
+            None,
+        );
+        assert_eq!(optimized, expected);
+        assert_eq!(fallback, expected);
+        assert_eq!(
+            crate::sumcheck::verify_pair(optimized.0.each_ref(), roots, LOG_LEN, &mut verifier)
+                .unwrap(),
+            optimized.1,
+        );
+        let extra = complete.sample_f128();
+        assert_eq!(recovered.sample_f128(), extra);
+        assert_eq!(non_register.sample_f128(), extra);
+        assert_eq!(verifier.sample_f128(), extra);
     }
 }

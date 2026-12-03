@@ -262,6 +262,34 @@ impl FastField {
         }
         result
     }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
+    pub(crate) fn reduction_constants32(&self) -> (u32, u32) {
+        debug_assert_eq!(self.base.bits, 32);
+        (self.base.modulus as u32, self.reciprocal32)
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
+    pub(crate) fn reduction_constants64(&self) -> (u64, u64) {
+        debug_assert_eq!(self.base.bits, 64);
+        (self.base.modulus as u64, self.reciprocal64)
+    }
+    #[inline]
+    pub(crate) fn multiply16(&self, a: u16, b: u16) -> u16 {
+        debug_assert_eq!(self.base.bits, 16);
+        let product = carryless(u64::from(a), u64::from(b)) as u32;
+        product as u16
+            ^ self.reduction[0][((product >> 16) & 255) as usize] as u16
+            ^ self.reduction[1][(product >> 24) as usize] as u16
+    }
     #[inline]
     pub fn multiply(&self, a: u128, b: u128) -> u128 {
         let bits = self.base.bits;
@@ -314,6 +342,34 @@ impl FastField {
     }
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+pub(crate) mod simd32 {
+    use std::arch::x86_64::{
+        __m512i, _mm512_and_si512, _mm512_clmulepi64_epi128, _mm512_set1_epi64, _mm512_srli_epi64,
+        _mm512_xor_si512,
+    };
+
+    /// Reduce the low qword of each 128-bit lane to a zero-extended K32 element.
+    /// Modulus and reciprocal are the broadcast low words used by scalar reduction.
+    #[inline]
+    #[target_feature(enable = "avx512f,vpclmulqdq")]
+    pub(crate) unsafe fn reduce(
+        product: __m512i,
+        modulus: __m512i,
+        reciprocal: __m512i,
+    ) -> __m512i {
+        let high = _mm512_srli_epi64::<32>(product);
+        let correction = _mm512_srli_epi64::<32>(_mm512_clmulepi64_epi128::<0>(high, reciprocal));
+        let quotient = _mm512_xor_si512(high, correction);
+        let remainder = _mm512_xor_si512(product, _mm512_clmulepi64_epi128::<0>(quotient, modulus));
+        _mm512_and_si512(remainder, _mm512_set1_epi64(u32::MAX as i64))
+    }
+}
+
 pub(crate) fn linear_tables(basis: &[F128]) -> Vec<[F128; 256]> {
     basis
         .chunks(8)
@@ -338,7 +394,7 @@ pub(crate) fn evaluate_linear(tables: &[[F128; 256]], mut value: u128) -> F128 {
 }
 
 #[inline]
-fn carryless(a: u64, b: u64) -> u128 {
+pub(crate) fn carryless(a: u64, b: u64) -> u128 {
     #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
     {
         use std::arch::x86_64::{_mm_clmulepi64_si128, _mm_set_epi64x};
@@ -499,6 +555,42 @@ mod tests {
                 field.reduce_product_table(u128::from(product)),
                 u128::from(expected)
             );
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[test]
+    fn simd_k32_reduces_each_polynomial_lane() {
+        use std::arch::x86_64::{_mm512_loadu_si512, _mm512_set1_epi64, _mm512_storeu_si512};
+
+        let field = FastField::for_width(32).unwrap();
+        let (modulus, reciprocal) = field.reduction_constants32();
+        let mut state = 0xa2e7_52fd_972e_be98;
+        for i in 0..128 {
+            let inputs: [u64; 8] = std::array::from_fn(|lane| match (i, lane) {
+                (0, 0) => 0,
+                (0, 2) => 1 << 63,
+                (0, 4) => u64::MAX,
+                _ => next(&mut state),
+            });
+            let mut outputs = [0u64; 8];
+            // SAFETY: native feature gates apply, and both arrays hold 64 bytes.
+            unsafe {
+                let product = _mm512_loadu_si512(inputs.as_ptr().cast());
+                let reduced = simd32::reduce(
+                    product,
+                    _mm512_set1_epi64(i64::from(modulus)),
+                    _mm512_set1_epi64(i64::from(reciprocal)),
+                );
+                _mm512_storeu_si512(outputs.as_mut_ptr().cast(), reduced);
+            }
+            for lane in [0, 2, 4, 6] {
+                assert_eq!(outputs[lane], u64::from(remainder32(inputs[lane], modulus)));
+            }
         }
     }
 

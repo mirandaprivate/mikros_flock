@@ -75,8 +75,8 @@ def packing_geometry(log_n, bits):
     digits = (log_n + 2 + bits - 1) // bits
     return {"value_bits": bits, "base_field_bits": bits, "kappa": kappa,
             "tag_bits": tag_bits, "copy_kappa": max(1, 128 // tag_bits),
-            "copy_field_bits": max(128, tag_bits),
-            "copy_mode": "packed" if tag_bits < 128 else ("unpacked_f128" if tag_bits == 128 else "unpacked_f256"),
+            "copy_field_bits": 128,
+            "copy_mode": "packed" if tag_bits < 128 else ("unpacked_f128" if tag_bits == 128 else "randomized_f128"),
             "witness_words": max(4 * (n // kappa), 1 << 15),
             "public_words": max(next_power_of_two(5 + 3 * digits) * (n // kappa), 1 << 15)}
 
@@ -235,10 +235,15 @@ def render_report(doc):
         for phase in names:
             values = [f"{row[key][phase]['median']:>13.3f}" if phase in row[key] else f"{'-':>13}" for row in doc["widths"]]
             lines.append(f"{phase:<28} " + " ".join(values))
-    lines += ["", "The wiring and gate count are fixed; arithmetic is over GF(2^b), so the statement changes with b.",
+    lines += ["", "The wiring and gate count are fixed across the binary witness fields GF(2^b).",
               "b=1 uses the specialized binary gate kernel; wider fields use the field reduction path, with gate kappa=1 at b=128.",
-              "Copy tags below 128 bits use packed permutation; 128/256-bit tags use ordinary ProductGKR over F128/F256.",
-              "Copy F bits is the reduction-field degree. Packed opening still reduces all claims to two native PCS terminals.",
+              "Copy tags below 128 bits use packed permutation. At 128 bits of tag capacity, ordinary ProductGKR uses F128."]
+    if any(row.get("copy_mode") == "unpacked_f256" for row in doc["widths"]):
+        lines.append("The recorded unpacked_f256 path uses an injective F256 tag and F256 ProductGKR.")
+    elif any(row.get("copy_mode") == "randomized_f128" for row in doc["widths"]):
+        lines.append("At 256 bits of tag capacity, a post-commitment challenge combines the value and position into one F128 tag for ProductGKR.")
+    lines += ["Tag bits is the capacity of the direct encoding. Copy F bits is the reduction-field degree.",
+              "Packed opening still reduces all claims to two native PCS terminals.",
               "Input is supplied in canonical packed-bit layout; witness generation and input-layout preparation are offline.",
               "Prover includes packed-input cloning, witness commitment, gate reduction, challenge-dependent conversion and copy preparation,",
               "permutation proving, packed opening, both witness/public PCS openings, buffer release and serialization.",

@@ -379,15 +379,7 @@ pub fn prepare_bits(
     statement: &BitWiringStatement,
 ) -> Result<PreparedWiring, Error> {
     let shape = statement.shape;
-    if packed.len() != shape.rows.div_ceil(128) {
-        return Err(Error::Length);
-    }
-    if shape.rows < 128 {
-        let raw = (packed[0].lo as u128) | ((packed[0].hi as u128) << 64);
-        if raw >> shape.rows != 0 {
-            return Err(Error::Padding);
-        }
-    }
+    validate_bit_witness(packed, shape.rows)?;
     let left = PackedBits::from_fn_parallel(shape.rows, shape.width, |row| {
         word_bit(packed[row >> 7], row & 127) | ((row as u128) << 1)
     })?;
@@ -397,6 +389,44 @@ pub fn prepare_bits(
     Ok(PreparedWiring {
         permutation: permutation::prepare(left, right)?,
         sigma_digest: statement.digest,
+    })
+}
+
+fn validate_bit_witness(packed: &[F128], bits: usize) -> Result<(), Error> {
+    if packed.len() != bits.div_ceil(128) {
+        return Err(Error::Length);
+    }
+    if bits < 128 {
+        let raw = (packed[0].lo as u128) | ((packed[0].hi as u128) << 64);
+        if raw >> bits != 0 {
+            return Err(Error::Padding);
+        }
+    }
+    Ok(())
+}
+
+/// Build the compact prover's coefficient trees from a fresh bit witness.
+/// The public wiring statement validates the tag labels in advance.
+pub fn prepare_bits_bounded_packed_online(
+    words: &[F128],
+    statement: &BitWiringStatement,
+) -> Result<crate::packed::BoundedPrepared, Error> {
+    let shape = statement.shape;
+    validate_bit_witness(words, shape.rows)?;
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
+    if let Some(prepared) = crate::packed::prepare_bit_tags_k32(shape, words, &statement.sigma) {
+        return prepared;
+    }
+    crate::packed::prepare_bounded_from_fn(shape, |row| {
+        let bit = word_bit(words[row >> 7], row & 127);
+        [
+            ((row as u128) << 1) | bit,
+            ((statement.sigma[row] as u128) << 1) | bit,
+        ]
     })
 }
 
@@ -688,6 +718,20 @@ fn packed_tag_eval(
         .iter()
         .flat_map(|&weight| claim.column_weights.iter().map(move |&rho| weight * rho))
         .collect::<Vec<_>>();
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "sse4.1",
+        target_feature = "vpclmulqdq"
+    ))]
+    if low_weights.len() >= 16 {
+        return statement
+            .sigma_tags
+            .par_chunks_exact(low_weights.len())
+            .zip(&eq.hi)
+            .map(|(tags, &high)| packed_tag_dot(tags, &low_weights).reduce() * high)
+            .reduce(|| F128::ZERO, |a, b| a + b);
+    }
     (0..eq.hi.len())
         .into_par_iter()
         .map(|hi| {
@@ -699,6 +743,62 @@ fn packed_tag_eval(
             sum.reduce() * eq.hi[hi]
         })
         .reduce(|| F128::ZERO, |a, b| a + b)
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "sse4.1",
+    target_feature = "vpclmulqdq"
+))]
+fn packed_tag_dot(tags: &[F128], weights: &[F128]) -> F256Unreduced {
+    use flock_field::gf2_128::x86_64::WideGhashX4;
+    use std::arch::x86_64::_mm512_loadu_si512;
+
+    debug_assert_eq!(tags.len(), weights.len());
+    let (tag_groups, tag_tail) = tags.as_chunks::<4>();
+    let (weight_groups, weight_tail) = weights.as_chunks::<4>();
+    // SAFETY: the native build enables the required features. Four
+    // consecutive F128 elements occupy 64 bytes in low, high word order.
+    let mut sum = unsafe {
+        let mut products = WideGhashX4::zero();
+        for (tags, weights) in tag_groups.iter().zip(weight_groups) {
+            products.mul_acc(
+                _mm512_loadu_si512(tags.as_ptr().cast()),
+                _mm512_loadu_si512(weights.as_ptr().cast()),
+            );
+        }
+        products.fold()
+    };
+    for (&tag, &weight) in tag_tail.iter().zip(weight_tail) {
+        sum ^= tag.mul_unreduced(weight);
+    }
+    sum
+}
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "sse4.1",
+    target_feature = "vpclmulqdq"
+))]
+#[test]
+fn packed_tag_dot_matches_scalar_for_all_lane_tails() {
+    use flock_field::test_rng::Rng;
+
+    let mut rng = Rng::new(0xed97_67a0_5223_cc41);
+    let tags: [F128; 37] = std::array::from_fn(|_| rng.f128());
+    let weights: [F128; 37] = std::array::from_fn(|_| rng.f128());
+    for len in 0..tags.len() {
+        let tags = &tags[1..1 + len];
+        let weights = &weights[..len];
+        let expected = tags
+            .iter()
+            .zip(weights)
+            .fold(F128::ZERO, |sum, (&a, &b)| sum + a * b);
+        assert_eq!(packed_tag_dot(tags, weights).reduce(), expected);
+    }
 }
 
 /// Remove both independently evaluated public tags, then authenticate their

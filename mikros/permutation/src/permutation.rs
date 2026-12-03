@@ -399,6 +399,45 @@ pub fn prove_committed_lockstep<C: Challenger>(
     prove_committed_impl(prepared, options, engine, c, Schedule::Lockstep)
 }
 
+/// Lockstep proof for already embedded F128 sources. The caller binds the
+/// source commitments before entering and authenticates both terminal queries
+/// in the specified source basis. Replay with [verify_committed_lockstep].
+pub fn prove_committed_dense_lockstep<C: Challenger>(
+    statement: &CommittedStatement,
+    sources: [&[F128]; 2],
+    c: &mut C,
+) -> Result<(Proof, CommittedClaims, Stats, Timings), Error> {
+    if sources.iter().any(|source| source.len() != statement.rows) {
+        return Err(Error::Statement);
+    }
+    statement.bind(c)?;
+    let padded = padded_len(statement.rows)?;
+    let schedule = Schedule::Lockstep;
+    c.observe_label(schedule.domain());
+    let z = c.sample_f128();
+    let mut p = Timings::default();
+    let [mut a, mut b] =
+        sources.map(|source| crate::packed::dense_extension_tree(source, padded, z, &mut p));
+    let (proof, leaves) = prove_trees(&mut a, &mut b, z, c, Engine::Combined, &mut p, schedule)?;
+    let tree = TreeStats {
+        subfield_bits: 128,
+        max_coefficient_bits: 128,
+        extension_bytes: (2 * padded - 1) * size_of::<F128>(),
+        ..TreeStats::default()
+    };
+    Ok((
+        proof,
+        CommittedClaims {
+            evaluations: leaf_queries(statement.width, leaves)?,
+        },
+        Stats {
+            left: tree.clone(),
+            right: tree,
+        },
+        p,
+    ))
+}
+
 fn prove_committed_impl<C: Challenger>(
     prepared: &PreparedPermutation,
     options: Options,

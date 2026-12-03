@@ -7,6 +7,7 @@ mod driver;
 mod pcs;
 
 pub use driver::run_with_args;
+pub use driver::{CopyMode, run_with_copy_mode};
 
 fn main() {
     if let Err(error) = run_with_args(std::env::args().skip(1).collect()) {

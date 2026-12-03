@@ -16,15 +16,32 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, String>;
-const LABELS: [&str; 2] = ["Mikros packed", "Full-extension F128"];
+const LABELS: [&str; 2] = ["Mikros packed", "Dense F128"];
 const IDS: [&str; 2] = ["packed", "full_extension"];
 const SEED: u64 = 0x4d49_4b52_4f53_1025;
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum CounterOrder {
+    PerAddress,
+    Total,
+    Exact,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum AddressPattern {
+    Uniform,
+    Hotspot,
+}
 
 #[derive(Serialize)]
 struct Options {
     log_ns: Vec<usize>,
     bits: Vec<usize>,
     table_log: usize,
+    counter_order: CounterOrder,
+    address_pattern: AddressPattern,
     threads: usize,
     reps: usize,
     warmups: usize,
@@ -48,6 +65,8 @@ fn options() -> Result<Options> {
         log_ns: vec![12, 16, 20],
         bits: vec![1, 2, 4, 8, 16],
         table_log: 8,
+        counter_order: CounterOrder::PerAddress,
+        address_pattern: AddressPattern::Uniform,
         threads: 64,
         reps: 6,
         warmups: 1,
@@ -60,7 +79,7 @@ fn options() -> Result<Options> {
         }
         if arg == "--help" || arg == "-h" {
             println!(
-                "cargo bench -p mikros --bench lookup_bitwidth -- --log-n 12,16,20 --bits 1,2,4,8,16 --table-log 8 --threads 64 --reps 6 --warmups 1 --out NEW_DIRECTORY\n\nN=2^log-n lookup queries, M=2^table-log table entries. The table values and public addresses use one deterministic seed. Each bitwidth masks the same table values. Sequential alternating methods; all proofs verified. Output directory must be new or empty. No PCS and no zero knowledge."
+                "cargo bench -p mikros --bench lookup_bitwidth -- --log-n 14 --bits 1,2,4,8,16 --table-log 8 --counter-order exact --threads 1 --reps 6 --out NEW_DIRECTORY\n\nCounter orders are per-address (default), total, and exact. Exact supports every logical value width 1..32. Choose --address-pattern uniform (default) or hotspot (one quarter of reads directed to a single entry). Both provers use identical inputs within each group. The benchmark checks source equations directly and measures the PIOP without PCS."
             );
             std::process::exit(0);
         }
@@ -71,6 +90,21 @@ fn options() -> Result<Options> {
             "--log-n" => o.log_ns = list(&value)?,
             "--bits" => o.bits = list(&value)?,
             "--table-log" => o.table_log = value.parse().map_err(|_| "invalid table-log")?,
+            "--counter-order" => {
+                o.counter_order = match value.as_str() {
+                    "per-address" => CounterOrder::PerAddress,
+                    "total" => CounterOrder::Total,
+                    "exact" => CounterOrder::Exact,
+                    _ => return Err("counter order must be per-address, total, or exact".into()),
+                }
+            }
+            "--address-pattern" => {
+                o.address_pattern = match value.as_str() {
+                    "uniform" => AddressPattern::Uniform,
+                    "hotspot" => AddressPattern::Hotspot,
+                    _ => return Err("address pattern must be uniform or hotspot".into()),
+                }
+            }
             "--threads" => o.threads = value.parse().map_err(|_| "invalid threads")?,
             "--reps" => o.reps = value.parse().map_err(|_| "invalid reps")?,
             "--warmups" => o.warmups = value.parse().map_err(|_| "invalid warmups")?,
@@ -79,13 +113,16 @@ fn options() -> Result<Options> {
         }
     }
     if o.log_ns.iter().any(|&n| !(1..=30).contains(&n))
-        || o.bits.iter().any(|b| ![1, 2, 4, 8, 16].contains(b))
+        || o.bits.iter().any(|b| match o.counter_order {
+            CounterOrder::Exact => !(1..=32).contains(b),
+            _ => ![1, 2, 4, 8, 16].contains(b),
+        })
         || o.table_log > 24
         || !(1..=256).contains(&o.threads)
         || !(1..=100).contains(&o.reps)
         || o.warmups > 10
     {
-        return Err("require log-n=1..30, bits in {1,2,4,8,16}, table-log=0..24, threads=1..256, reps=1..100, warmups=0..10 (the protocol also validates the combined tuple width)".into());
+        return Err("require log-n=1..30, bits in {1,2,4,8,16} or 1..32 for exact counter encoding, table-log=0..24, threads=1..256, reps=1..100, warmups=0..10 (the protocol also validates the combined tuple width)".into());
     }
     Ok(o)
 }
@@ -149,8 +186,10 @@ struct Sample {
     log_n: usize,
     query_rows: usize,
     table_rows: usize,
+    max_access_count: usize,
     value_bits: usize,
     position_bits: usize,
+    public_label_bits: usize,
     tuple_bits: usize,
     packing_width: usize,
     segment_len: usize,
@@ -197,7 +236,7 @@ fn run(o: &Options, log: &mut Log) -> Result<()> {
             "os": std::env::consts::OS,
             "rustflags_runtime": std::env::var("RUSTFLAGS").ok(),
             "scope": "indexed lookup PIOP with public address schedule; no PCS; no zero knowledge",
-            "baseline": "Lasso-style full F128 on the same public schedule; not a native BabySpartan measurement",
+            "baseline": "Lasso-style dense F128 tuples on the same public schedule",
             "sampling": "same input and transcript per method; alternate order; warmups excluded from medians",
             "prover_timer": "all prove() work, including source checks and witness tuple/coefficient preparation",
             "verifier_timer": "verify_profiled(), including linear public-schedule evaluation; excludes direct source-oracle checks",
@@ -219,13 +258,29 @@ fn run(o: &Options, log: &mut Log) -> Result<()> {
         let n = 1usize << log_n;
         let table_rows = 1usize << o.table_log;
         let start = Instant::now();
-        let addresses: Vec<_> = (0..n).map(|i| address(i, table_rows)).collect();
+        let addresses: Vec<_> = (0..n)
+            .map(|i| {
+                if matches!(o.address_pattern, AddressPattern::Hotspot) && i.is_multiple_of(4) {
+                    0
+                } else {
+                    address(i, table_rows)
+                }
+            })
+            .collect();
         let address_generation_ms = ms(start);
         for &bits in &o.bits {
             log.line(format!("[lookup] setup N=2^{log_n}, value_bits={bits}"))?;
             let start = Instant::now();
             let plan = pool
-                .install(|| PublicSchedule::new(table_rows, &addresses, bits))
+                .install(|| match o.counter_order {
+                    CounterOrder::PerAddress => {
+                        PublicSchedule::new_per_address(table_rows, &addresses, bits)
+                    }
+                    CounterOrder::Total => PublicSchedule::new(table_rows, &addresses, bits),
+                    CounterOrder::Exact => {
+                        PublicSchedule::new_exact_counters(table_rows, &addresses, bits)
+                    }
+                })
                 .map_err(|e| e.to_string())?;
             let public_plan_ms = ms(start);
             let start = Instant::now();
@@ -250,9 +305,9 @@ fn run(o: &Options, log: &mut Log) -> Result<()> {
                 .map_err(|e| e.to_string())?;
             let statement_hash_ms = ms(start);
             log.line(format!(
-                "[lookup] value_bits={} position_bits={} tuple_bits={} kappa'={} segment={} encoded_rows={} d={}; public_plan={public_plan_ms:.3} ms, inputs={input_generation_ms:.3} ms, statement_hash={statement_hash_ms:.3} ms",
-                plan.value_bits(), plan.position_bits(), plan.tuple_bits(), plan.packing_width(),
-                plan.segment_len(), plan.encoded_rows(), plan.d()
+                "[lookup] value_bits={} public_label_bits={} tuple_bits={} kappa'={} max_accesses={} segment={} encoded_rows={}; public_plan={public_plan_ms:.3} ms, inputs={input_generation_ms:.3} ms, statement_hash={statement_hash_ms:.3} ms",
+                plan.value_bits(), plan.public_label_bits(), plan.tuple_bits(), plan.packing_width(), plan.max_access_count(),
+                plan.segment_len(), plan.encoded_rows()
             ))?;
             let mut expected_hash: [Option<String>; 2] = [None, None];
             for round in 0..o.warmups + o.reps {
@@ -321,12 +376,20 @@ fn run(o: &Options, log: &mut Log) -> Result<()> {
                         ));
                     }
                     expected_hash[method] = Some(proof_blake3.clone());
+                    let mut prover_phases_ms = phases(&output.timings)?;
+                    prover_phases_ms.extend(
+                        phases(&output.kernel_timings)?
+                            .into_iter()
+                            .map(|(key, value)| (format!("permutation.{key}"), value)),
+                    );
                     let row = Sample {
                         log_n,
                         query_rows: n,
                         table_rows,
+                        max_access_count: plan.max_access_count(),
                         value_bits: bits,
                         position_bits: plan.position_bits(),
+                        public_label_bits: plan.public_label_bits(),
                         tuple_bits: plan.tuple_bits(),
                         packing_width: if method == 0 { plan.packing_width() } else { 1 },
                         segment_len: plan.segment_len(),
@@ -351,7 +414,7 @@ fn run(o: &Options, log: &mut Log) -> Result<()> {
                         public_plan_ms,
                         input_generation_ms,
                         statement_hash_ms,
-                        prover_phases_ms: phases(&output.timings)?,
+                        prover_phases_ms,
                         verifier_phases_ms: phases(&verify_timings)?,
                         proof_blake3,
                         verified: true,
@@ -458,8 +521,10 @@ struct Summary {
     log_n: usize,
     value_bits: usize,
     position_bits: usize,
+    public_label_bits: usize,
     tuple_bits: usize,
     packing_width: usize,
+    max_access_count: usize,
     method: &'static str,
     samples: usize,
     prover_ms: f64,
@@ -519,8 +584,10 @@ fn summarize(samples: &[Sample]) -> Vec<Summary> {
                 log_n,
                 value_bits,
                 position_bits: first.position_bits,
+                public_label_bits: first.public_label_bits,
                 tuple_bits: first.tuple_bits,
                 packing_width: first.packing_width,
+                max_access_count: first.max_access_count,
                 method,
                 samples: rows.len(),
                 prover_ms: median(rows.iter().map(|s| s.prover_ms).collect()),
@@ -537,11 +604,11 @@ fn summarize(samples: &[Sample]) -> Vec<Summary> {
 }
 fn summary_csv(path: &Path, summaries: &[Summary]) -> Result<()> {
     let mut file = File::create(path).map_err(|e| e.to_string())?;
-    writeln!(file, "log_n,value_bits,position_bits,tuple_bits,kappa,method,samples,prover_ms,verifier_ms,proof_bytes,input_bytes,coefficient_bytes,tree_storage_bytes").map_err(|e| e.to_string())?;
+    writeln!(file, "log_n,value_bits,position_bits,tuple_bits,kappa,method,samples,prover_ms,verifier_ms,proof_bytes,input_bytes,coefficient_bytes,tree_storage_bytes,max_access_count,public_label_bits").map_err(|e| e.to_string())?;
     for s in summaries {
         writeln!(
             file,
-            "{},{},{},{},{},{},{},{:.9},{:.9},{},{},{},{}",
+            "{},{},{},{},{},{},{},{:.9},{:.9},{},{},{},{},{},{}",
             s.log_n,
             s.value_bits,
             s.position_bits,
@@ -556,7 +623,9 @@ fn summary_csv(path: &Path, summaries: &[Summary]) -> Result<()> {
             s.coefficient_bytes
                 .map_or_else(String::new, |v| v.to_string()),
             s.tree_storage_bytes
-                .map_or_else(String::new, |v| v.to_string())
+                .map_or_else(String::new, |v| v.to_string()),
+            s.max_access_count,
+            s.public_label_bits,
         )
         .map_err(|e| e.to_string())?;
     }
@@ -568,7 +637,7 @@ fn report(log: &mut Log, rows: &[Summary]) -> Result<()> {
         "{:>6} {:>4} {:>5} {:>5} {:>6} {:>12} {:>12} {:>9} {:>12} {:>12}",
         "log N",
         "bits",
-        "pos",
+        "label",
         "tuple",
         "kappa'",
         "Packed ms",
@@ -588,7 +657,7 @@ fn report(log: &mut Log, rows: &[Summary]) -> Result<()> {
             "{:>6} {:>4} {:>5} {:>5} {:>6} {:>12.3} {:>12.3} {:>8.3}x {:>12} {:>12}",
             packed.log_n,
             packed.value_bits,
-            packed.position_bits,
+            packed.public_label_bits,
             packed.tuple_bits,
             packed.packing_width,
             packed.prover_ms,
@@ -622,7 +691,7 @@ fn report(log: &mut Log, rows: &[Summary]) -> Result<()> {
     }
     log.line("\nProver includes witness tuple conversion, coefficient preparation, internal source checks, and the reduction. Public schedule setup, input generation, Statement source hashing, serialization, and direct source-oracle checks are excluded and recorded separately in raw data.")?;
     log.line("Verifier includes public-schedule linear evaluation. Direct source claims were checked outside this timer; no PCS is instantiated. Proof bytes count bincode PIOP messages. This is not a zero-knowledge implementation.")?;
-    log.line("Full-extension F128 is a Lasso-style baseline on the identical public schedule, not a native BabySpartan measurement. Position/counter widths can dominate tuple width, so increasing value bitwidth need not change kappa'. Phase medians are reported in summary.json; medians of phases need not sum to the median total.")?;
+    log.line("Dense F128 is a Lasso-style baseline on the identical public schedule. Position and counter widths can dominate tuple width. Kernel timings in summary.json are attribution within the permutation reduction.")?;
     log.line("Storage N/A means that backend does not expose the corresponding statistic, not zero allocation. Coefficient and tree statistics cover different objects and must not be compared as peak memory. Method-specific scratch pools are retained across repetitions and released after each bitwidth group.")
 }
 

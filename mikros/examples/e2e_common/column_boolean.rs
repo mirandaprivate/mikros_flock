@@ -45,21 +45,23 @@ fn start<C: Challenger>(log_n: usize, ch: &mut C) {
     ch.observe_bytes(&(log_n as u64).to_le_bytes());
     ch.observe_bytes(&256u64.to_le_bytes());
 }
-fn witness_claim(claim: multiple_image::PublicBatchClaims) -> Result<TensorClaim, String> {
+pub(crate) fn witness_claim(
+    weights: Vec<F128>,
+    witness: multiple_image::PointClaim,
+) -> Result<TensorClaim, String> {
     // The group factors may sum to zero; no normalization is allowed.
-    let weights: [F128; 2] = claim
-        .weights
+    let weights: [F128; 2] = weights
         .try_into()
         .map_err(|_| "column R1CS block weights")?;
     let mut rows = vec![weights];
-    rows.extend(claim.witness.point.iter().map(|&r| [F128::ONE + r, r]));
+    rows.extend(witness.point.iter().map(|&r| [F128::ONE + r, r]));
     Ok(TensorClaim {
         columns: basis(),
         rows,
-        value: claim.witness.value,
+        value: witness.value,
     })
 }
-fn identity_claim(group: usize, query: &MatrixClaim) -> TensorClaim {
+pub(crate) fn identity_claim(group: usize, query: &MatrixClaim) -> TensorClaim {
     let mut rows = vec![if group == 0 {
         [F128::ONE, F128::ZERO]
     } else {
@@ -72,12 +74,12 @@ fn identity_claim(group: usize, query: &MatrixClaim) -> TensorClaim {
         value: query.value,
     }
 }
-fn bytes(words: &[F128]) -> &[u8] {
+pub(crate) fn bytes(words: &[F128]) -> &[u8] {
     assert!(cfg!(target_endian = "little"));
     // F128 is repr(C), lo then hi, representing binary instance coordinates.
     unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), std::mem::size_of_val(words)) }
 }
-fn deinterleave(words: &[F128], serial: bool) -> [Vec<F128>; 2] {
+pub(crate) fn deinterleave(words: &[F128], serial: bool) -> [Vec<F128>; 2] {
     assert_eq!(words.len() % 2, 0);
     if serial {
         let mut even = Vec::with_capacity(words.len() / 2);
@@ -160,7 +162,7 @@ pub fn prove_with_matrix<C: Challenger>(
             ch,
         )?;
         linchecks.push(proof);
-        other.push(witness_claim(claim)?);
+        other.push(witness_claim(claim.weights, claim.witness)?);
     }
     let images_end = elapsed();
     other.extend(
@@ -223,7 +225,7 @@ pub fn verify_with_matrix<C: Challenger>(
             &proof.linchecks[side],
             ch,
         )?;
-        other.push(witness_claim(claim)?);
+        other.push(witness_claim(claim.weights, claim.witness)?);
     }
     other.extend(
         sources

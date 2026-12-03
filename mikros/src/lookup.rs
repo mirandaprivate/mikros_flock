@@ -183,6 +183,90 @@ fn weight_native(values: &mut [F128], weights: &[F128]) {
     }
 }
 
+/// Bind two independent column maps and produce the first IP message in one pass.
+pub(crate) fn pack_projected_pair_with_message_into(
+    a: &[u8],
+    b: &[u8],
+    a_weights: &[F128; 128],
+    b_weights: &[F128; 128],
+    a_out: &mut Vec<F128>,
+    b_out: &mut Vec<F128>,
+) -> [F128; 2] {
+    assert_eq!(a.len(), b.len());
+    assert!(a.len().is_multiple_of(ROW_BYTES));
+    let rows = a.len() / ROW_BYTES;
+    let a_table = BindingTable::new(a_weights);
+    let b_table = BindingTable::new(b_weights);
+    let a_storage = crate::inner_product::prepare_output(a_out, rows);
+    let b_storage = crate::inner_product::prepare_output(b_out, rows);
+    let project = |start: usize,
+                   a_out: &mut [MaybeUninit<F128>],
+                   b_out: &mut [MaybeUninit<F128>]| {
+        let range = start * ROW_BYTES..(start + a_out.len()) * ROW_BYTES;
+        let a = &a[range.clone()];
+        let b = &b[range];
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq",
+            target_feature = "pclmulqdq",
+            target_feature = "sse4.1"
+        ))]
+        {
+            // SAFETY: The feature gates match the kernel. Both slices have one
+            // complete input row per uninitialized output slot.
+            unsafe { x86_64::pack_projected_pair_wide(&a_table, &b_table, a, b, a_out, b_out) }
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq",
+            target_feature = "pclmulqdq",
+            target_feature = "sse4.1"
+        )))]
+        {
+            let mut sums = [F256Unreduced::ZERO; 2];
+            for (row, (a_out, b_out)) in a_out.chunks_mut(2).zip(b_out.chunks_mut(2)).enumerate() {
+                let first = row * 2 * ROW_BYTES;
+                let a0 = a_table.fold(&a[first..first + ROW_BYTES]);
+                let b0 = b_table.fold(&b[first..first + ROW_BYTES]);
+                a_out[0].write(a0);
+                b_out[0].write(b0);
+                if a_out.len() == 2 {
+                    let a1 = a_table.fold(&a[first + ROW_BYTES..first + 2 * ROW_BYTES]);
+                    let b1 = b_table.fold(&b[first + ROW_BYTES..first + 2 * ROW_BYTES]);
+                    a_out[1].write(a1);
+                    b_out[1].write(b1);
+                    sums[0] ^= a0.mul_unreduced(b0);
+                    sums[1] ^= (a0 + a1).mul_unreduced(b0 + b1);
+                }
+            }
+            sums
+        }
+    };
+    let sums = if rows < 4096 || rayon::current_num_threads() == 1 {
+        project(0, a_storage, b_storage)
+    } else {
+        a_storage
+            .par_chunks_mut(1024)
+            .zip(b_storage.par_chunks_mut(1024))
+            .enumerate()
+            .map(|(chunk, (a_out, b_out))| project(chunk * 1024, a_out, b_out))
+            .reduce(
+                || [F256Unreduced::ZERO; 2],
+                |a, b| [a[0] ^ b[0], a[1] ^ b[1]],
+            )
+    };
+    // SAFETY: Each disjoint task fully initialized both output chunks.
+    unsafe {
+        a_out.set_len(rows);
+        b_out.set_len(rows);
+    }
+    sums.map(F256Unreduced::reduce)
+}
+
 /// Bind adjacent rows, apply B's weight, and produce the first IP message in
 /// one input pass. Only eight packed A/B rows are live before their output
 /// write, avoiding a second complete scan of the two packed vectors.

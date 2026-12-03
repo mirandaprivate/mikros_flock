@@ -102,7 +102,7 @@ pub enum FlockVerifyError {
 /// would cost with the prover's parallelism, since the pool below is otherwise
 /// the one place that decision is made. Read once per process, so a single run
 /// measures a single configuration.
-fn verifier_threads() -> usize {
+pub fn verifier_threads() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         var("FLOCK_VERIFY_THREADS")

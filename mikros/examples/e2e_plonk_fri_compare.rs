@@ -1,4 +1,4 @@
-//! Compare binary PLONK with additive FRI against native FLOCK public-CSC R1CS.
+//! Compare Mikros with additive FRI against native FLOCK public-CSC R1CS.
 //! The Python bench driver launches one backend per process.
 #![recursion_limit = "256"]
 #![allow(dead_code)]
@@ -12,6 +12,7 @@ mod native;
 
 fn route_arguments(args: Vec<String>) -> Result<(String, Vec<String>), String> {
     let mut system = None;
+    let mut mikros_protocol = None;
     let mut forwarded = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut args = args.into_iter();
@@ -33,21 +34,29 @@ fn route_arguments(args: Vec<String>) -> Result<(String, Vec<String>), String> {
             "--log-gates" | "--threads" | "--repetitions" | "--warmups" | "--seed" => {
                 forwarded.extend([key, value]);
             }
+            "--mikros-protocol" if matches!(value.as_str(), "plonk" | "normalized-r1cs") => {
+                mikros_protocol = Some(value);
+            }
             _ => return Err(format!("unknown or repeated option {key}")),
         }
     }
     let system = system.unwrap_or_else(|| "mikros".into());
     match system.as_str() {
-        "mikros" => (),
-        "flock" => forwarded.extend([
+        "mikros" | "mikros-direct-f128" => {
+            if let Some(protocol) = mikros_protocol {
+                forwarded.extend(["--mikros-protocol".into(), protocol]);
+            }
+        }
+        "flock" if mikros_protocol.is_none() => forwarded.extend([
             "--system".into(),
             "flock".into(),
             "--mode".into(),
             "single".into(),
         ]),
+        "flock" => return Err("--mikros-protocol applies only to the Mikros worker".into()),
         _ => {
             return Err(
-                "worker requires --system mikros or flock; use the bench driver for both".into(),
+                "unknown comparison worker; use the bench driver to run the comparison".into(),
             );
         }
     }
@@ -55,12 +64,26 @@ fn route_arguments(args: Vec<String>) -> Result<(String, Vec<String>), String> {
 }
 
 pub fn run_with_args(args: Vec<String>) -> Result<(), String> {
+    run_worker(args, false)
+}
+
+pub fn run_paper_with_args(args: Vec<String>) -> Result<(), String> {
+    run_worker(args, true)
+}
+
+fn run_worker(args: Vec<String>, paper: bool) -> Result<(), String> {
     let (system, forwarded) = route_arguments(args)?;
-    if system == "mikros" {
-        fri::run_with_args(forwarded)
-    } else {
-        native::run_with_args(forwarded);
-        Ok(())
+    match system.as_str() {
+        "mikros" if paper => fri::run_with_copy_mode(forwarded, fri::CopyMode::PaperPacked),
+        "mikros" => fri::run_with_args(forwarded),
+        "mikros-direct-f128" if paper => {
+            fri::run_with_copy_mode(forwarded, fri::CopyMode::PaperDirectF128)
+        }
+        "flock" => {
+            native::run_with_args(forwarded);
+            Ok(())
+        }
+        _ => Err("the direct F128 worker belongs to the single-instance paper benchmark".into()),
     }
 }
 

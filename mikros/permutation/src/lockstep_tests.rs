@@ -74,6 +74,22 @@ fn lockstep_prepared_full_reference_and_optimized_agree() {
         .unwrap();
         let expected_next = baseline.sample_f128();
         authenticate(&source, &expected_claims);
+        let field = crate::field::SmallField::for_width(width).unwrap();
+        let dense = [source.left(), source.right()].map(|bits| {
+            (0..bits.rows())
+                .map(|i| field.embed(bits.row(i)))
+                .collect::<Vec<_>>()
+        });
+        let mut dense_challenger = ch();
+        let (proof, claims, _, _) = permutation::prove_committed_dense_lockstep(
+            source.statement(),
+            dense.each_ref().map(Vec::as_slice),
+            &mut dense_challenger,
+        )
+        .unwrap();
+        assert_eq!(proof, expected_proof);
+        assert_eq!(claims, expected_claims);
+        assert_eq!(dense_challenger.sample_f128(), expected_next);
         for strategy in [Strategy::BitwidthAware, Strategy::FullExtension] {
             let options = Options {
                 strategy,

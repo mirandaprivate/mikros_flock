@@ -29,6 +29,7 @@ serde = { workspace = true }
 bincode = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 # Tests, benches, and examples use the insecure `RandomChallenger`, gated in
 # flock-transcript behind its `unsound-challenger` feature. Enabling it dev-only makes
 # it available to test/bench/example builds without leaking into normal builds.
@@ -53,6 +54,10 @@ harness = false
 
 [[bench]]
 name = "pcs_commit"
+harness = false
+
+[[bench]]
+name = "pcs_full"
 harness = false
 
 [[bench]]

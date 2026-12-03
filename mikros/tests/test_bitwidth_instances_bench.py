@@ -91,7 +91,8 @@ class BenchTests(unittest.TestCase):
                 self.assertEqual(report["metadata"]["kappa"], 128//b)
                 self.assertEqual(summary["ram_mib"], 16)
         self.assertEqual(bench.packing_geometry(20,64)["copy_field_bits"], 128)
-        self.assertEqual(bench.packing_geometry(20,128)["copy_field_bits"], 256)
+        self.assertEqual(bench.packing_geometry(20,128)["copy_field_bits"], 128)
+        self.assertEqual(bench.packing_geometry(20,128)["copy_mode"], "randomized_f128")
         self.assertEqual(bench.memory_estimate(20,128,"multiple")["estimated_gib"], 200)
 
     def test_incomplete_wrong_dimension_and_nonfinite_results_rejected(self):

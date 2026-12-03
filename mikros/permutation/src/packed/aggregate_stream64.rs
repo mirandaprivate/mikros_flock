@@ -1,25 +1,31 @@
-//! Bounded K64/kappa=2 coefficient aggregation without whole parent/sample arrays.
+//! Bounded K64/kappa=2 column and constant-quotient aggregation.
 //!
-//! Each equality-low block is generated from its four-leaf rows once. Its two
-//! parent columns and the off-domain sample's constant coefficient remain in
-//! reusable worker-local storage and use the existing mixed-field dot-product
-//! kernel. Its linear coefficient follows from the parent linear coefficients.
-//! The high/low equality convention and implicit monic term match `aggregate`.
+//! The column interpolants at nodes 0 and 1 have slopes a0+a1 and b0+b1.
+//! Their product minus its interpolant is (X^2+X) times the product of the
+//! slopes. The common shift z cancels in both slopes, so the quotient can
+//! be accumulated in GF(2^64) coefficients without evaluating a sample.
 
-use super::{Domain, Polys, aggregate_kernel};
+use super::{Domain, Polys, aggregate_kernel, aggregate_tower::invert_binary_basis};
+use crate::field::{FastField, carryless, evaluate_linear, from_raw, linear_tables, raw};
 use flock_core::zerocheck::univariate_skip::SplitEqGhash;
 use flock_field::F128;
 use rayon::prelude::*;
+use std::sync::OnceLock;
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+mod avx512;
 
 struct Scratch {
-    parents: Polys,
-    // Only this coefficient is passed to the dot-product kernel; the sample's
-    // implicit monic term and linear coefficient are reconstructed separately.
-    sample_constants: Polys,
+    parents: Option<Polys>,
+    quotient: Polys,
 }
 
 impl Scratch {
-    fn new(rows: usize) -> Self {
+    fn new(rows: usize, generate_parents: bool) -> Self {
         let polys = |columns: usize, degree: usize| Polys {
             count: rows * columns,
             degree,
@@ -28,114 +34,342 @@ impl Scratch {
             bytes: vec![0; rows * columns * degree * 8],
         };
         Self {
-            parents: polys(2, 2),
-            sample_constants: polys(1, 1),
+            parents: generate_parents.then(|| polys(2, 2)),
+            quotient: polys(1, 1),
         }
     }
 
     fn fill(&mut self, leaves: &Polys, start: usize, domain: &Domain) {
-        let rows = self.sample_constants.count;
+        let rows = self.quotient.count;
         let source = &leaves.bytes[start * 32..(start + rows) * 32];
-        // Domain::new uses nodes {0,1} and the off-domain node 2, hence
-        // L1(2)=2. Multiplication by this polynomial-basis element is one
-        // shift and modulus correction, rather than a general field product.
-        debug_assert_eq!(domain.off_weights[0][1], 2);
-        for ((input, parents), sample) in source
+        let mut parents = self.parents.as_mut().map(|p| p.bytes.chunks_exact_mut(32));
+        for (input, quotient) in source
             .chunks_exact(32)
-            .zip(self.parents.bytes.chunks_exact_mut(32))
-            .zip(self.sample_constants.bytes.chunks_exact_mut(8))
+            .zip(self.quotient.bytes.chunks_exact_mut(8))
         {
             let word = |i: usize| {
                 u64::from_le_bytes(input[i * 8..(i + 1) * 8].try_into().unwrap()) as u128
             };
             let [a0, a1, b0, b1] = [word(0), word(1), word(2), word(3)];
-            let coefficients = [
-                domain.base.multiply(a0, b0),
-                a0 ^ b0,
-                domain.base.multiply(a1, b1),
-                a1 ^ b1,
-            ];
-            for (out, coefficient) in parents.chunks_exact_mut(8).zip(coefficients) {
-                out.copy_from_slice(&(coefficient as u64).to_le_bytes());
+            if let Some(rows) = &mut parents {
+                let coefficients = [
+                    domain.base.multiply(a0, b0),
+                    a0 ^ b0,
+                    domain.base.multiply(a1, b1),
+                    a1 ^ b1,
+                ];
+                for (out, coefficient) in rows.next().unwrap().chunks_exact_mut(8).zip(coefficients)
+                {
+                    out.copy_from_slice(&(coefficient as u64).to_le_bytes());
+                }
             }
-            let a = a0 ^ domain.field.multiply_by_x(a0 ^ a1);
-            let b = b0 ^ domain.field.multiply_by_x(b0 ^ b1);
-            sample.copy_from_slice(&(domain.field.multiply(a, b) as u64).to_le_bytes());
+            let product = domain.base.multiply(a0 ^ a1, b0 ^ b1) as u64;
+            quotient.copy_from_slice(&product.to_le_bytes());
         }
     }
 }
 
-/// Return the same `(columns, samples)` as materializing K64's degree-two
-/// parents and off-domain samples and calling `aggregate` on each.
-///
-/// `point` uses low-bit-first Boolean coordinates. All row weights, including
-/// zero weights at Boolean challenge coordinates, remain intact. No transcript
-/// calls, global caches, or source-dependent shortcuts occur here.
-pub(super) fn columns_and_samples(
+/// Decompose shared equality weights into `K64 + alpha * K64`. Convert
+/// each weight once; the row loop only accumulates unreduced K64 products.
+struct Coordinates {
+    alpha: F128,
+    decode: Vec<[F128; 256]>,
+    embed_product: Vec<[F128; 256]>,
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
+    x64: F128,
+}
+
+impl Coordinates {
+    fn shared() -> &'static Self {
+        static COORDINATES: OnceLock<Coordinates> = OnceLock::new();
+        COORDINATES.get_or_init(|| {
+            let field = FastField::for_width(64).unwrap();
+            // The GHASH generator has degree 128 over GF(2), hence degree
+            // two over the actual embedded K64. Check the binary basis.
+            let alpha = from_raw(2);
+            let basis = std::array::from_fn(|i| {
+                let power = field.base.basis()[i % 64];
+                raw(if i < 64 { power } else { alpha * power })
+            });
+            let inverse = invert_binary_basis(&basis).expect("K64 tower basis has full rank");
+            let beta = field.base.basis()[1];
+            let beta64 = (0..6).fold(beta, |power, _| power.square());
+            let powers: [F128; 128] = std::array::from_fn(|i| {
+                let power = field.base.basis()[i % 64];
+                if i < 64 { power } else { beta64 * power }
+            });
+            Self {
+                alpha,
+                decode: linear_tables(&inverse.map(from_raw)),
+                embed_product: linear_tables(&powers),
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512f",
+                    target_feature = "vpclmulqdq"
+                ))]
+                x64: beta64,
+            }
+        })
+    }
+
+    fn block(
+        &self,
+        leaves: &Polys,
+        parent: Option<&Polys>,
+        start: usize,
+        weights: &[[u64; 2]],
+        field: &FastField,
+    ) -> [F128; 5] {
+        let range = start * 32..(start + weights.len()) * 32;
+        let parents = parent.map(|p| &p.bytes[range.clone()]);
+        let leaves = &leaves.bytes[range];
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ))]
+        if weights.len() % 4 == 0 {
+            let (products, high_products) = avx512::block(leaves, parents, weights);
+            let has_high = [parent.is_none(), false, parent.is_none(), false, true];
+            return std::array::from_fn(|i| {
+                let evaluate = |j| {
+                    let value = evaluate_linear(&self.embed_product, products[i][j]);
+                    if has_high[i] {
+                        value + self.x64 * evaluate_linear(&self.embed_product, high_products[i][j])
+                    } else {
+                        value
+                    }
+                };
+                evaluate(0) + self.alpha * evaluate(1)
+            });
+        }
+        let parents = parents.map(|bytes| bytes.as_chunks::<32>().0);
+        let mut products = [[0; 2]; 5];
+        let decode_row = |row: &[u8; 32]| {
+            let (words, _) = row.as_chunks::<8>();
+            std::array::from_fn(|i| u64::from_le_bytes(words[i]))
+        };
+        let multiply = |a, b| field.multiply(u128::from(a), u128::from(b)) as u64;
+        for (i, (row, &[lo, hi])) in leaves.as_chunks::<32>().0.iter().zip(weights).enumerate() {
+            let [a0, a1, b0, b1] = decode_row(row);
+            let [p0, s0, p1, s1] = match parents {
+                Some(rows) => decode_row(&rows[i]),
+                None => [multiply(a0, b0), a0 ^ b0, multiply(a1, b1), a1 ^ b1],
+            };
+            let quotient = multiply(a0 ^ a1, b0 ^ b1);
+            for ([acc_lo, acc_hi], coefficient) in
+                products.iter_mut().zip([p0, s0, p1, s1, quotient])
+            {
+                *acc_lo ^= carryless(coefficient, lo);
+                *acc_hi ^= carryless(coefficient, hi);
+            }
+        }
+        // Evaluating the unreduced polynomial at beta is equivalent to
+        // reducing in K64 and embedding. It is linear and outside the row loop.
+        products.map(|[lo, hi]| {
+            evaluate_linear(&self.embed_product, lo)
+                + self.alpha * evaluate_linear(&self.embed_product, hi)
+        })
+    }
+}
+
+fn use_coordinates(rows: usize) -> bool {
+    rows >= 32 && cfg!(all(target_arch = "x86_64", target_feature = "pclmulqdq"))
+}
+
+pub(super) fn warmup_hadamard() {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
+    Coordinates::shared();
+}
+
+/// Weighted products at nodes 0 and 1, followed by the constant quotient.
+pub(super) fn hadamard(a: &[F128], b: &[F128], rows: &[[F128; 2]]) -> Option<[F128; 3]> {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
+    if a.len() == b.len()
+        && a.len().is_power_of_two()
+        && a.len().ilog2() as usize == rows.len()
+        && use_coordinates(a.len())
+    {
+        use flock_core::pcs::functional::row_weights;
+        let tower = Coordinates::shared();
+        let n_lo = (rows.len() / 2).clamp(5, 11);
+        let (lo, hi) = rows.split_at(n_lo);
+        let weights = row_weights(lo)
+            .into_iter()
+            .map(|weight| {
+                let w = evaluate_linear(&tower.decode, raw(weight));
+                [w.lo, w.hi]
+            })
+            .collect::<Vec<_>>();
+        let sums = row_weights(hi)
+            .par_iter()
+            .enumerate()
+            .filter(|&(_, weight)| !weight.is_zero())
+            .map(|(tile, &weight)| {
+                let start = tile * weights.len();
+                let end = start + weights.len();
+                // SAFETY: The build enables the instructions, and the three
+                // equally sized slices contain complete groups of four words.
+                let (low, high) =
+                    unsafe { avx512::hadamard(&a[start..end], &b[start..end], &weights) };
+                std::array::from_fn(|i| {
+                    let evaluate = |j| {
+                        evaluate_linear(&tower.embed_product, low[i][j])
+                            + tower.x64 * evaluate_linear(&tower.embed_product, high[i][j])
+                    };
+                    weight * (evaluate(0) + tower.alpha * evaluate(1))
+                })
+            })
+            .reduce(
+                || [F128::ZERO; 3],
+                |left, right| std::array::from_fn(|i| left[i] + right[i]),
+            );
+        return Some(sums);
+    }
+    let _ = (a, b, rows);
+    None
+}
+
+/// Return the two column claims and the constant coefficient of the quotient.
+/// Reuse the prepared parents when available, or regenerate one tile at a time.
+#[cfg(test)]
+pub(super) fn columns_and_quotient(
     leaves: &Polys,
+    parent: Option<&Polys>,
     domain: &Domain,
     point: &[F128],
     powers: &[F128],
 ) -> (Vec<F128>, Vec<F128>) {
-    assert_eq!((leaves.bits, leaves.degree, leaves.stride), (64, 1, 8));
+    let [result] = columns_and_quotient_batch([(leaves, parent)], domain, point, powers);
+    result
+}
+
+/// The two lockstep trees use the same equality point and powers of z. Decode
+/// the low equality weights into the K64 tower once and keep that tile hot
+/// while consuming the corresponding rows from both sources.
+pub(super) fn columns_and_quotient_pair(
+    sides: [(&Polys, Option<&Polys>); 2],
+    domain: &Domain,
+    point: &[F128],
+    powers: &[F128],
+) -> [(Vec<F128>, Vec<F128>); 2] {
+    columns_and_quotient_batch(sides, domain, point, powers)
+}
+
+fn columns_and_quotient_batch<const SIDES: usize>(
+    sides: [(&Polys, Option<&Polys>); SIDES],
+    domain: &Domain,
+    point: &[F128],
+    powers: &[F128],
+) -> [(Vec<F128>, Vec<F128>); SIDES] {
     assert_eq!(domain.kappa, 2);
     assert_eq!((domain.base.base.bits, domain.field.base.bits), (64, 64));
-    assert_eq!(domain.off_weights.len(), 1);
-    assert_eq!(domain.off_weights[0].len(), 2);
-    assert_eq!(domain.off_weights[0][0] ^ domain.off_weights[0][1], 1);
-    assert_eq!(domain.off_weights[0][1], 2);
-    assert_eq!(leaves.count % 4, 0);
-    assert_eq!(leaves.bytes.len(), leaves.count * 8);
-    let rows = leaves.count / 4;
+    assert!(powers.len() >= 3);
+    debug_assert_eq!(powers[0], F128::ONE);
+    let rows = sides[0].0.count / 4;
     assert!(rows.is_power_of_two());
     assert_eq!(point.len(), rows.ilog2() as usize);
-    assert!(powers.len() >= 3);
+    for (leaves, parent) in sides {
+        assert_eq!((leaves.bits, leaves.degree, leaves.stride), (64, 1, 8));
+        assert_eq!(leaves.count, rows * 4);
+        assert_eq!(leaves.bytes.len(), rows * 32);
+        if let Some(parent) = parent {
+            assert_eq!(
+                (parent.count, parent.degree, parent.bits),
+                (rows * 2, 2, 64)
+            );
+            assert_eq!(parent.stride, 16);
+            assert_eq!(parent.bytes.len(), rows * 32);
+        }
+    }
 
-    let eq = SplitEqGhash::with_n_hi(point, point.len() / 2);
+    let log_low = point.len().div_ceil(2);
+    let eq = SplitEqGhash::with_n_hi(point, point.len() - log_low);
     assert_eq!(eq.lo.len() * eq.hi.len(), rows);
+    let coordinates = use_coordinates(eq.lo.len()).then(|| {
+        let tower = Coordinates::shared();
+        let weights = eq
+            .lo
+            .iter()
+            .map(|&weight| {
+                let w = evaluate_linear(&tower.decode, raw(weight));
+                [w.lo, w.hi]
+            })
+            .collect::<Vec<_>>();
+        (tower, weights)
+    });
     // A bounded number of jobs amortizes allocations over several high blocks.
     // At N=2^30, each scratch is 40*2^15 bytes (1.25 MiB), with one live scratch
     // per active worker. No scratch size grows linearly with the full source.
     let jobs = rayon::current_num_threads().max(1).saturating_mul(4);
     let chunk_len = eq.hi.len().div_ceil(jobs).max(1);
-    let coefficients = eq
-        .hi
-        .par_chunks(chunk_len)
-        .enumerate()
-        .map(|(chunk, hi_weights)| {
-            let mut scratch = Scratch::new(eq.lo.len());
-            let mut sums = [F128::ZERO; 5];
-            for (offset, &hi) in hi_weights.iter().enumerate() {
-                let start = (chunk * chunk_len + offset) * eq.lo.len();
-                scratch.fill(leaves, start, domain);
-                let columns = aggregate_kernel::block(&scratch.parents, 2, domain.base, 0, &eq.lo);
-                let samples =
-                    aggregate_kernel::block(&scratch.sample_constants, 1, domain.field, 0, &eq.lo);
-                for (sum, value) in sums.iter_mut().zip(columns.into_iter().chain(samples)) {
+    let accumulate = |(chunk, hi_weights): (usize, &[F128])| {
+        let mut scratch = coordinates.is_none().then(|| {
+            Scratch::new(
+                eq.lo.len(),
+                sides.iter().any(|(_, parent)| parent.is_none()),
+            )
+        });
+        let mut sums = [[F128::ZERO; 5]; SIDES];
+        for (offset, &hi) in hi_weights.iter().enumerate() {
+            let start = (chunk * chunk_len + offset) * eq.lo.len();
+            for (sums, (leaves, parent)) in sums.iter_mut().zip(sides) {
+                let weighted = if let Some((tower, weights)) = &coordinates {
+                    tower.block(leaves, parent, start, weights, domain.base)
+                } else {
+                    let scratch = scratch.as_mut().unwrap();
+                    scratch.fill(leaves, start, domain);
+                    let (columns, column_start) = match parent {
+                        Some(parent) => (parent, start),
+                        None => (scratch.parents.as_ref().unwrap(), 0),
+                    };
+                    let columns =
+                        aggregate_kernel::block(columns, 2, domain.base, column_start, &eq.lo);
+                    let quotient =
+                        aggregate_kernel::block(&scratch.quotient, 1, domain.base, 0, &eq.lo);
+                    [columns[0], columns[1], columns[2], columns[3], quotient[0]]
+                };
+                for (sum, value) in sums.iter_mut().zip(weighted) {
                     *sum += value * hi;
                 }
             }
-            sums
-        })
-        .reduce(
-            || [F128::ZERO; 5],
-            |mut a, b| {
-                for (a, b) in a.iter_mut().zip(b) {
-                    *a += b;
-                }
-                a
-            },
-        );
-    let evaluate =
-        |i: usize| powers[2] + coefficients[i] * powers[0] + coefficients[i + 1] * powers[1];
-    // With u0=a0+b0 and u1=a1+b1, the sample's linear coefficient is
-    // u0 + 2*(u0+u1). Embedding preserves this identity, including after the
-    // common extension-field row weights. Reconstruct it after aggregation
-    // instead of embedding and accumulating a sixth coefficient in every row.
-    let sample_linear =
-        coefficients[1] + domain.field.embed(2) * (coefficients[1] + coefficients[3]);
-    let sample = powers[2] + coefficients[4] * powers[0] + sample_linear * powers[1];
-    (vec![evaluate(0), evaluate(2)], vec![sample])
+        }
+        sums
+    };
+    let zero = || [[F128::ZERO; 5]; SIDES];
+    let add = |mut a: [[F128; 5]; SIDES], b: [[F128; 5]; SIDES]| {
+        for (a, b) in a.iter_mut().zip(b) {
+            for (a, b) in a.iter_mut().zip(b) {
+                *a += b;
+            }
+        }
+        a
+    };
+    let coefficients = if rayon::current_num_threads() == 1 {
+        accumulate((0, &eq.hi))
+    } else {
+        eq.hi
+            .par_chunks(chunk_len)
+            .enumerate()
+            .map(accumulate)
+            .reduce(zero, add)
+    };
+    coefficients.map(|coefficients| {
+        let evaluate = |i: usize| powers[2] + coefficients[i] + coefficients[i + 1] * powers[1];
+        (vec![evaluate(0), evaluate(2)], vec![coefficients[4]])
+    })
 }
 
 #[cfg(test)]
@@ -174,16 +408,16 @@ mod tests {
 
     fn materialized(
         leaves: &Polys,
+        parents: &Polys,
         domain: &Domain,
         point: &[F128],
         powers: &[F128],
     ) -> (Vec<F128>, Vec<F128>) {
-        let parents = prepare_parent_layer(leaves, 2, domain);
         let samples = prepare_parent_samples(leaves, 2, domain);
-        (
-            aggregate(&parents, 2, domain.base, point, powers),
-            aggregate(&samples, 1, domain.field, point, powers),
-        )
+        let columns = aggregate(parents, 2, domain.base, point, powers);
+        let samples = aggregate(&samples, 1, domain.field, point, powers);
+        let quotient = domain.quotient(&columns, &samples);
+        (columns, quotient)
     }
 
     #[test]
@@ -193,6 +427,7 @@ mod tests {
         for log_rows in [0, 1, 2, 3, 6, 10, 14] {
             for kind in 0..5 {
                 let leaves = leaves(log_rows, kind);
+                let parents = prepare_parent_layer(&leaves, 2, &domain);
                 for point_kind in 0..4 {
                     let point: Vec<_> = (0..log_rows)
                         .map(|i| match point_kind {
@@ -209,11 +444,15 @@ mod tests {
                         _ => rng.f128(),
                     };
                     let powers = [F128::ONE, z, z.square()];
-                    assert_eq!(
-                        columns_and_samples(&leaves, &domain, &point, &powers),
-                        materialized(&leaves, &domain, &point, &powers),
-                        "log_rows={log_rows}, kind={kind}, point_kind={point_kind}"
-                    );
+                    let expected = materialized(&leaves, &parents, &domain, &point, &powers);
+                    for parent in [None, Some(&parents)] {
+                        assert_eq!(
+                            columns_and_quotient(&leaves, parent, &domain, &point, &powers),
+                            expected,
+                            "log_rows={log_rows}, kind={kind}, point_kind={point_kind}, reuse={}",
+                            parent.is_some()
+                        );
+                    }
                 }
             }
         }
@@ -227,24 +466,94 @@ mod tests {
         let point: Vec<_> = (0..5).map(|_| rng.f128()).collect();
         let z = rng.f128();
         let mut expected = [F128::ZERO; 3];
-        let off: Vec<_> = domain.off_weights[0]
-            .iter()
-            .map(|&x| domain.field.base.embed(x))
-            .collect();
         for row in 0..leaves.count / 4 {
             let weight = row_weight(&point, row);
             let input: [F128; 4] =
                 std::array::from_fn(|j| domain.base.base.embed(leaves.coefficient(4 * row + j, 0)));
             expected[0] += weight * (input[0] + z) * (input[2] + z);
             expected[1] += weight * (input[1] + z) * (input[3] + z);
-            expected[2] += weight
-                * (off[0] * input[0] + off[1] * input[1] + z)
-                * (off[0] * input[2] + off[1] * input[3] + z);
+            expected[2] += weight * (input[0] + input[1]) * (input[2] + input[3]);
         }
         assert_eq!(
-            columns_and_samples(&leaves, &domain, &point, &[F128::ONE, z, z.square()]),
+            columns_and_quotient(&leaves, None, &domain, &point, &[F128::ONE, z, z.square()]),
             (expected[..2].to_vec(), expected[2..].to_vec())
         );
+    }
+
+    #[test]
+    fn paired_k64_matches_both_independent_aggregates() {
+        let domain = Domain::new(FastField::for_width(64).unwrap());
+        let mut rng = Rng::new(0x6432_af11);
+        let z = rng.f128();
+        let powers = [F128::ONE, z, z.square()];
+        for log_rows in [3, 10] {
+            let left = leaves(log_rows, 0);
+            let right = leaves(log_rows, 3);
+            let left_parents = prepare_parent_layer(&left, 2, &domain);
+            let right_parents = prepare_parent_layer(&right, 2, &domain);
+            let point: Vec<_> = (0..log_rows).map(|_| rng.f128()).collect();
+            let expected = [
+                materialized(&left, &left_parents, &domain, &point, &powers),
+                materialized(&right, &right_parents, &domain, &point, &powers),
+            ];
+            for threads in [1, 3] {
+                let workers = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                workers.install(|| {
+                    for left_parent in [None, Some(&left_parents)] {
+                        for right_parent in [None, Some(&right_parents)] {
+                            let actual = columns_and_quotient_pair(
+                                [(&left, left_parent), (&right, right_parent)],
+                                &domain,
+                                &point,
+                                &powers,
+                            );
+                            assert_eq!(actual, expected);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[test]
+    fn k64_hadamard_matches_independent_extension_field_products() {
+        let field = FastField::for_width(64).unwrap();
+        let mut rng = Rng::new(0x6432_f197);
+        for log_rows in [5, 8, 14] {
+            let a: Vec<_> = (0..1 << log_rows).map(|_| rng.f128()).collect();
+            let b: Vec<_> = (0..1 << log_rows).map(|_| rng.f128()).collect();
+            let mut rows: Vec<_> = (0..log_rows).map(|_| [rng.f128(), rng.f128()]).collect();
+            rows[3][0] = rows[3][1];
+            rows[4][1] = F128::ZERO;
+            let expected =
+                a.iter()
+                    .zip(&b)
+                    .enumerate()
+                    .fold([F128::ZERO; 3], |mut sums, (row, (&a, &b))| {
+                        let weight = rows
+                            .iter()
+                            .enumerate()
+                            .fold(F128::ONE, |w, (i, pair)| w * pair[(row >> i) & 1]);
+                        let [a0, a1, b0, b1] =
+                            [a.lo, a.hi, b.lo, b.hi].map(|x| field.embed(x.into()));
+                        sums[0] += weight * a0 * b0;
+                        sums[1] += weight * a1 * b1;
+                        sums[2] += weight * (a0 + a1) * (b0 + b1);
+                        sums
+                    });
+            assert_eq!(
+                hadamard(&a, &b, &rows),
+                use_coordinates(a.len()).then_some(expected)
+            );
+        }
     }
 
     #[test]
@@ -255,14 +564,15 @@ mod tests {
         let point: Vec<_> = (0..12).map(|_| rng.f128()).collect();
         let z = rng.f128();
         let powers = [F128::ONE, z, z.square()];
-        let expected = materialized(&leaves, &domain, &point, &powers);
+        let parents = prepare_parent_layer(&leaves, 2, &domain);
+        let expected = materialized(&leaves, &parents, &domain, &point, &powers);
         for threads in [1, 4] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .unwrap();
             assert_eq!(
-                pool.install(|| columns_and_samples(&leaves, &domain, &point, &powers)),
+                pool.install(|| columns_and_quotient(&leaves, None, &domain, &point, &powers)),
                 expected,
                 "threads={threads}"
             );
@@ -274,7 +584,7 @@ mod tests {
         use crate::packed::{prepare_bounded, prove_bounded, prove_bounded_compact, verify};
 
         let mut rng = Rng::new(0x6432_b197);
-        for (rows, width, sparse) in [(256, 64, false), (259, 64, true), (259, 33, true)] {
+        for (rows, width, sparse) in [(4096, 64, false), (259, 64, true), (259, 33, true)] {
             let values: Vec<_> = (0..rows)
                 .map(|i| {
                     if !sparse {

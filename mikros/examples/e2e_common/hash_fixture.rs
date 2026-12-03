@@ -108,16 +108,20 @@ pub struct HashFixture {
 
 impl HashFixture {
     pub fn new(kind: HashKind, count: usize) -> Self {
+        Self::with_csc_cache(kind, count, true)
+    }
+
+    pub fn with_csc_cache(kind: HashKind, count: usize, build_csc: bool) -> Self {
         assert!((1..=1 << 19).contains(&count));
         match kind {
-            HashKind::Sha256 => Self::sha256(count),
-            HashKind::Blake3 => Self::blake3(count),
+            HashKind::Sha256 => Self::sha256(count, build_csc),
+            HashKind::Blake3 => Self::blake3(count, build_csc),
             HashKind::Keccak => Self::keccak(count),
         }
     }
 
-    fn sha256(count: usize) -> Self {
-        let old = TreeFixture::independent_compressions(count);
+    fn sha256(count: usize, build_csc: bool) -> Self {
+        let old = TreeFixture::independent_compressions_with_csc_cache(count, build_csc);
         let schema = old.registry.types()[0].io_schema.clone();
         let public_bindings = (0..count)
             .flat_map(|row| {
@@ -147,7 +151,7 @@ impl HashFixture {
         fixture
     }
 
-    fn blake3(count: usize) -> Self {
+    fn blake3(count: usize, build_csc: bool) -> Self {
         // k_log=14 plus nu>=8 reaches the smallest native PCS shape m22.
         let nu = (count.next_power_of_two().ilog2() as usize).max(8);
         let mut rng = Rng::new(FIXTURE_SEED);
@@ -199,7 +203,9 @@ impl HashFixture {
         );
         let circuit = Circuit::new(&registry, vec![count], public.len(), classes)
             .expect("independent BLAKE3 compression wiring must be valid");
-        let _ = r1cs.csc_lincheck_circuit();
+        if build_csc {
+            let _ = r1cs.csc_lincheck_circuit();
+        }
         let fixture = Self {
             kind: HashKind::Blake3,
             nu,

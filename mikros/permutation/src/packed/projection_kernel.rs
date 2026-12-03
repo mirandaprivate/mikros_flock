@@ -2,33 +2,128 @@
 //! Challenge-dependent matrices are built inside `project`; source bytes keep
 //! their original physical order. No transformed witness is cached offline.
 
-use flock_field::F128;
+use flock_field::{F128, F256Unreduced};
 use rayon::prelude::*;
 use std::mem::MaybeUninit;
 
-// [16-byte input half][output byte][input byte within that half].
-type Matrices = [[[u64; 16]; 16]; 2];
+use crate::{bits::transpose8, field::linear_tables};
 
-fn matrices(basis: &[F128]) -> Matrices {
-    let mut maps = [[[0u64; 16]; 16]; 2];
+#[cfg(target_arch = "x86_64")]
+pub(super) use native::transpose_16x16_byte_lanes;
+
+#[inline(always)]
+fn project_row<const BYTES: usize>(
+    row: &[u8; BYTES],
+    tables: &[[F128; 256]; BYTES],
+    constant: F128,
+) -> F128 {
+    let mut sum0 = constant;
+    let mut sum1 = F128::ZERO;
+    let mut sum2 = F128::ZERO;
+    let mut sum3 = F128::ZERO;
+    // Fixed-width rows avoid repacking coefficients into integer words, and
+    // independent XOR accumulators allow table reads to overlap.
+    for i in (0..BYTES).step_by(4) {
+        sum0 += tables[i][row[i] as usize];
+        sum1 += tables[i + 1][row[i + 1] as usize];
+        sum2 += tables[i + 2][row[i + 2] as usize];
+        sum3 += tables[i + 3][row[i + 3] as usize];
+    }
+    (sum0 + sum1) + (sum2 + sum3)
+}
+
+pub(super) fn project_portable<const BYTES: usize>(
+    bytes: &[u8],
+    basis: &[F128],
+    constant: F128,
+    a: &mut [MaybeUninit<F128>],
+    b: &mut [MaybeUninit<F128>],
+) {
+    assert_eq!(basis.len(), BYTES * 8);
+    let tables = linear_tables(basis);
+    project_portable_with_tables::<BYTES>(bytes, &tables, constant, a, b);
+}
+
+pub(super) fn project_portable_with_tables<const BYTES: usize>(
+    bytes: &[u8],
+    tables: &[[F128; 256]],
+    constant: F128,
+    a: &mut [MaybeUninit<F128>],
+    b: &mut [MaybeUninit<F128>],
+) {
+    let (rows, tail) = bytes.as_chunks::<BYTES>();
+    let (pairs, last) = rows.as_chunks::<2>();
+    assert!(tail.is_empty() && last.is_empty());
+    assert_eq!(pairs.len(), a.len());
+    assert_eq!(a.len(), b.len());
+    let tables: &[[F128; 256]; BYTES] = tables.try_into().unwrap();
+    a.par_iter_mut()
+        .zip(b.par_iter_mut())
+        .zip(pairs.par_iter())
+        .with_min_len(1024)
+        .for_each(|((a, b), [even, odd])| {
+            a.write(project_row(even, tables, constant));
+            b.write(project_row(odd, tables, constant));
+        });
+}
+
+pub(super) fn project_dense_portable(
+    bytes: &[u8],
+    basis: &[F128],
+    constant: F128,
+    out: &mut [MaybeUninit<F128>],
+) {
+    let (rows, tail) = bytes.as_chunks::<16>();
+    assert!(tail.is_empty());
+    assert_eq!((rows.len(), basis.len()), (out.len(), 128));
+    let tables = linear_tables(basis);
+    let tables: &[[F128; 256]; 16] = tables.as_slice().try_into().unwrap();
+    out.par_iter_mut()
+        .zip(rows.par_iter())
+        .with_min_len(1024)
+        .for_each(|(out, row)| {
+            out.write(project_row(row, tables, constant));
+        });
+}
+
+// [output byte][input byte within a 16-byte block].
+type MatrixBlock = [[u64; 16]; 16];
+
+fn matrices(basis: &[F128]) -> Vec<MatrixBlock> {
+    let mut maps = vec![[[0u64; 16]; 16]; basis.len() / 128];
     for (input, images) in basis.chunks_exact(8).enumerate() {
-        for (bit, &image) in images.iter().enumerate() {
-            let bytes = (u128::from(image.lo) | (u128::from(image.hi) << 64)).to_le_bytes();
-            for output in 0..16 {
-                for output_bit in 0..8 {
-                    // GFNI output bit i uses matrix byte 7-i, with input bit
-                    // ordering unchanged. This matches native_coordinates.
-                    maps[input / 16][output][input % 16] |=
-                        u64::from((bytes[output] >> output_bit) & 1)
-                            << (8 * (7 - output_bit) + bit);
-                }
-            }
+        let image_bytes: [[u8; 16]; 8] = std::array::from_fn(|bit| {
+            let image = images[bit];
+            (u128::from(image.lo) | (u128::from(image.hi) << 64)).to_le_bytes()
+        });
+        for (output, row) in maps[input / 16].iter_mut().enumerate() {
+            let columns = u64::from_le_bytes(image_bytes.map(|image| image[output]));
+            // GFNI output bit i uses matrix byte 7-i.
+            row[input % 16] = transpose8(columns).swap_bytes();
         }
     }
     maps
 }
 
-fn available() -> bool {
+/// One reusable linear map on already transposed 16-byte input coordinates.
+#[cfg(target_arch = "x86_64")]
+pub(super) struct PlaneProjection(MatrixBlock);
+
+#[cfg(target_arch = "x86_64")]
+impl PlaneProjection {
+    pub(super) fn new(basis: &[F128; 128]) -> Self {
+        Self(matrices(basis)[0])
+    }
+
+    /// # Safety
+    /// The current CPU must support GFNI, AVX-512F and AVX-512BW.
+    pub(super) unsafe fn project(&self, planes: &[[u8; 64]; 16]) -> [F128; 64] {
+        // SAFETY: The caller ensures the instruction set is available.
+        unsafe { native::project_planes(planes, &self.0) }
+    }
+}
+
+pub(super) fn available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         std::is_x86_feature_detected!("gfni")
@@ -39,6 +134,16 @@ fn available() -> bool {
     {
         false
     }
+}
+
+#[inline]
+pub(super) fn zero_tile(bytes: &[u8]) -> bool {
+    let (blocks, remainder) = bytes.as_chunks::<64>();
+    blocks.iter().all(|block| *block == [0; 64]) && remainder.iter().all(|&byte| byte == 0)
+}
+
+fn skip_zero_tiles(rows: usize) -> bool {
+    rows >= 1 << 16
 }
 
 /// Initialize all even/odd outputs when the shape and native CPU are supported.
@@ -52,7 +157,8 @@ pub(super) fn project(
     a: &mut [MaybeUninit<F128>],
     b: &mut [MaybeUninit<F128>],
 ) -> bool {
-    if !matches!(input_bytes, 16 | 32)
+    if !(16..=1024).contains(&input_bytes)
+        || !input_bytes.is_multiple_of(16)
         || a.len() != b.len()
         || basis.len() != input_bytes * 8
         || a.len()
@@ -64,6 +170,7 @@ pub(super) fn project(
         return false;
     }
     let maps = matrices(basis);
+    let skip_zero = skip_zero_tiles(2 * a.len());
     #[cfg(target_arch = "x86_64")]
     a.par_chunks_mut(1024)
         .zip(b.par_chunks_mut(1024))
@@ -71,6 +178,11 @@ pub(super) fn project(
         .for_each(|(block, (a, b))| {
             let first = 2 * block * 1024 * input_bytes;
             let input = &bytes[first..first + 2 * a.len() * input_bytes];
+            if skip_zero && zero_tile(input) {
+                a.fill(MaybeUninit::new(constant));
+                b.fill(MaybeUninit::new(constant));
+                return;
+            }
             // SAFETY: available() checked all declared instructions. The input
             // slice covers exactly two rows per even/odd output pair, and each
             // chunk owns all its disjoint initialized output destinations.
@@ -80,43 +192,133 @@ pub(super) fn project(
 }
 
 /// Initialize one extension-field value per physical input row, retaining row
-/// order. The matrices are built here from the current challenge-dependent
-/// basis. Unsupported shapes or CPUs return false without writing any output.
+/// order. When requested, multiply consecutive pairs while each chunk is hot.
+/// Unsupported shapes or CPUs return false without writing any output.
 pub(super) fn project_dense(
     bytes: &[u8],
     input_bytes: usize,
     basis: &[F128],
     constant: F128,
     out: &mut [MaybeUninit<F128>],
+    parents: Option<&mut [MaybeUninit<F128>]>,
 ) -> bool {
     if !matches!(input_bytes, 16 | 32)
         || basis.len() != input_bytes * 8
         || out.len().checked_mul(input_bytes) != Some(bytes.len())
+        || parents
+            .as_ref()
+            .is_some_and(|values| values.len().checked_mul(2) != Some(out.len()))
         || !available()
     {
         return false;
     }
-    let maps = matrices(basis);
     #[cfg(target_arch = "x86_64")]
-    out.par_chunks_mut(2048)
-        .enumerate()
-        .for_each(|(block, out)| {
-            let first = block * 2048 * input_bytes;
+    {
+        const CHUNK_ROWS: usize = 2048;
+        let maps = matrices(basis);
+        let skip_zero = skip_zero_tiles(out.len());
+        let constant_parent = MaybeUninit::new(constant.square());
+        let project_chunk = |block: usize, out: &mut [MaybeUninit<F128>]| {
+            let first = block * CHUNK_ROWS * input_bytes;
             let input = &bytes[first..first + out.len() * input_bytes];
+            if skip_zero && zero_tile(input) {
+                out.fill(MaybeUninit::new(constant));
+                return true;
+            }
             // SAFETY: available() checked the required ISA. Each input row
             // maps to one output slot, and all parallel output chunks are
             // disjoint. chunk_dense initializes its full output, including tails.
             unsafe { native::chunk_dense(input, input_bytes, basis, &maps, constant, out) };
-        });
+            false
+        };
+        if let Some(parents) = parents {
+            out.par_chunks_mut(CHUNK_ROWS)
+                .zip(parents.par_chunks_mut(CHUNK_ROWS / 2))
+                .enumerate()
+                .for_each(|(block, (out, parents))| {
+                    if project_chunk(block, out) {
+                        parents.fill(constant_parent);
+                        return;
+                    }
+                    // SAFETY: project_chunk initialized every field element in
+                    // this chunk. F128 and MaybeUninit<F128> have the same layout.
+                    let children = unsafe {
+                        std::slice::from_raw_parts(out.as_ptr().cast::<F128>(), out.len())
+                    };
+                    crate::kernels::multiply_pairs(children, 0, parents);
+                });
+        } else {
+            out.par_chunks_mut(CHUNK_ROWS)
+                .enumerate()
+                .for_each(|(block, out)| {
+                    project_chunk(block, out);
+                });
+        }
+    }
     true
+}
+
+/// Project two 128-bit rows per index with independent GFNI maps. Compute
+/// the caller's unreduced pair sum while each output tile is in cache.
+/// Returns `None` on unsupported hardware or an invalid row shape.
+pub fn project_bit_linear_pair(
+    a: &[u8],
+    b: &[u8],
+    a_basis: &[F128; 128],
+    b_basis: &[F128; 128],
+    accumulate: impl Fn(&[F128], &[F128]) -> [F256Unreduced; 2] + Sync,
+) -> Option<((Vec<F128>, Vec<F128>), [F128; 2])> {
+    if a.len() != b.len() || !a.len().is_multiple_of(16) || !available() {
+        return None;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (a_basis, b_basis, accumulate);
+        None
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        const TILE: usize = 1024;
+        let rows = a.len() / 16;
+        let mut a_out = Vec::with_capacity(rows);
+        let mut b_out = Vec::with_capacity(rows);
+        let a_maps = matrices(a_basis);
+        let b_maps = matrices(b_basis);
+        let zero = || [F256Unreduced::ZERO; 2];
+        let sums = a_out.spare_capacity_mut()[..rows]
+            .par_chunks_mut(TILE)
+            .zip(b_out.spare_capacity_mut()[..rows].par_chunks_mut(TILE))
+            .enumerate()
+            .map(|(tile, (a_out, b_out))| {
+                let first = tile * TILE * 16;
+                let end = first + a_out.len() * 16;
+                // SAFETY: ISA was checked before entering the jobs. Both
+                // kernels initialize every element of these disjoint tiles.
+                unsafe {
+                    native::chunk_dense(&a[first..end], 16, a_basis, &a_maps, F128::ZERO, a_out);
+                    native::chunk_dense(&b[first..end], 16, b_basis, &b_maps, F128::ZERO, b_out);
+                    let a = std::slice::from_raw_parts(a_out.as_ptr().cast::<F128>(), a_out.len());
+                    let b = std::slice::from_raw_parts(b_out.as_ptr().cast::<F128>(), b_out.len());
+                    accumulate(a, b)
+                }
+            })
+            .reduce(zero, |a, b| [a[0] ^ b[0], a[1] ^ b[1]]);
+        // SAFETY: Rayon has joined all jobs and every output is initialized.
+        unsafe {
+            a_out.set_len(rows);
+            b_out.set_len(rows);
+        }
+        Some(((a_out, b_out), sums.map(F256Unreduced::reduce)))
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 mod native {
-    use super::{F128, Matrices, MaybeUninit};
+    use super::{F128, MatrixBlock, MaybeUninit};
     use std::arch::x86_64::{
-        __m512i, _mm512_gf2p8affine_epi64_epi8, _mm512_loadu_si512, _mm512_permutex2var_epi64,
-        _mm512_set_epi64, _mm512_set1_epi64, _mm512_setzero_si512, _mm512_storeu_si512,
+        __m512i, _mm_loadu_si128, _mm512_castsi128_si512, _mm512_gf2p8affine_epi64_epi8,
+        _mm512_inserti32x4, _mm512_loadu_si512, _mm512_permutex2var_epi64, _mm512_set_epi64,
+        _mm512_set1_epi64, _mm512_setzero_si512, _mm512_shuffle_i32x4, _mm512_storeu_si512,
         _mm512_unpackhi_epi8, _mm512_unpackhi_epi16, _mm512_unpackhi_epi32, _mm512_unpackhi_epi64,
         _mm512_unpacklo_epi8, _mm512_unpacklo_epi16, _mm512_unpacklo_epi32, _mm512_unpacklo_epi64,
         _mm512_xor_si512,
@@ -126,7 +328,9 @@ mod native {
     /// Applying this transpose twice recovers the exact original row ordering.
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw")]
-    unsafe fn transpose(mut rows: [__m512i; 16]) -> [__m512i; 16] {
+    pub(in crate::packed) unsafe fn transpose_16x16_byte_lanes(
+        mut rows: [__m512i; 16],
+    ) -> [__m512i; 16] {
         let mut next = [_mm512_setzero_si512(); 16];
         for i in (0..16).step_by(2) {
             next[i] = _mm512_unpacklo_epi8(rows[i], rows[i + 1]);
@@ -167,81 +371,129 @@ mod native {
         _mm512_permutex2var_epi64(lo, indices, hi)
     }
 
+    #[inline]
+    #[target_feature(enable = "gfni,avx512f,avx512bw")]
+    fn add_plane_map(planes: &[__m512i; 16], map: &MatrixBlock, converted: &mut [__m512i; 16]) {
+        // Four independent result registers keep the 16 source planes
+        // live without requiring 16 simultaneous result accumulators.
+        for group in (0..16).step_by(4) {
+            let mut r0 = converted[group];
+            let mut r1 = converted[group + 1];
+            let mut r2 = converted[group + 2];
+            let mut r3 = converted[group + 3];
+            for input in 0..16 {
+                let value = planes[input];
+                r0 = _mm512_xor_si512(
+                    r0,
+                    _mm512_gf2p8affine_epi64_epi8::<0>(
+                        value,
+                        _mm512_set1_epi64(map[group][input] as i64),
+                    ),
+                );
+                r1 = _mm512_xor_si512(
+                    r1,
+                    _mm512_gf2p8affine_epi64_epi8::<0>(
+                        value,
+                        _mm512_set1_epi64(map[group + 1][input] as i64),
+                    ),
+                );
+                r2 = _mm512_xor_si512(
+                    r2,
+                    _mm512_gf2p8affine_epi64_epi8::<0>(
+                        value,
+                        _mm512_set1_epi64(map[group + 2][input] as i64),
+                    ),
+                );
+                r3 = _mm512_xor_si512(
+                    r3,
+                    _mm512_gf2p8affine_epi64_epi8::<0>(
+                        value,
+                        _mm512_set1_epi64(map[group + 3][input] as i64),
+                    ),
+                );
+            }
+            converted[group] = r0;
+            converted[group + 1] = r1;
+            converted[group + 2] = r2;
+            converted[group + 3] = r3;
+        }
+    }
+
+    #[target_feature(enable = "gfni,avx512f,avx512bw")]
+    pub(super) fn project_planes(planes: &[[u8; 64]; 16], map: &MatrixBlock) -> [F128; 64] {
+        let planes = planes.each_ref().map(|plane| {
+            // SAFETY: A plane has 64 fully initialized bytes.
+            unsafe { _mm512_loadu_si512(plane.as_ptr().cast()) }
+        });
+        let mut converted = [_mm512_setzero_si512(); 16];
+        add_plane_map(&planes, map, &mut converted);
+        // SAFETY: The 16 vectors form a complete 64-row tile. After this
+        // transpose, lanes in vector i are rows i, i+16, i+32 and i+48.
+        let rows = unsafe { transpose_16x16_byte_lanes(converted) };
+        let mut out = [F128::ZERO; 64];
+        for group in 0..4 {
+            let [a, b, c, d] = rows.as_chunks::<4>().0[group];
+            let even_ab = _mm512_shuffle_i32x4::<0x88>(a, b);
+            let odd_ab = _mm512_shuffle_i32x4::<0xdd>(a, b);
+            let even_cd = _mm512_shuffle_i32x4::<0x88>(c, d);
+            let odd_cd = _mm512_shuffle_i32x4::<0xdd>(c, d);
+            let sorted = [
+                _mm512_shuffle_i32x4::<0x88>(even_ab, even_cd),
+                _mm512_shuffle_i32x4::<0x88>(odd_ab, odd_cd),
+                _mm512_shuffle_i32x4::<0xdd>(even_ab, even_cd),
+                _mm512_shuffle_i32x4::<0xdd>(odd_ab, odd_cd),
+            ];
+            for (lane, values) in sorted.into_iter().enumerate() {
+                // SAFETY: Four outputs fit starting at 16*lane + 4*group.
+                unsafe {
+                    _mm512_storeu_si512(out.as_mut_ptr().add(16 * lane + 4 * group).cast(), values)
+                };
+            }
+        }
+        out
+    }
+
     /// Map a complete 64-row tile. DENSE stores all rows in physical order;
     /// otherwise a and b receive the 32 even and 32 odd rows, respectively.
     #[target_feature(enable = "gfni,avx512f,avx512bw")]
     unsafe fn tile<const DENSE: bool>(
         bytes: *const u8,
         input_bytes: usize,
-        maps: &Matrices,
+        maps: &[MatrixBlock],
         constant: F128,
         a: *mut MaybeUninit<F128>,
         b: *mut MaybeUninit<F128>,
     ) {
-        // SAFETY: caller supplies 64 complete 16/32-byte rows. DENSE requires
+        // SAFETY: caller supplies 64 complete rows of input_bytes bytes. DENSE requires
         // 64 writable outputs in a and never uses b; otherwise each pointer
-        // has 32 writable slots. Loads read at most 2048 bytes, and stores
+        // has 32 writable slots. The input loads stay inside those rows, and stores
         // initialize exactly 1024 output bytes in total. No prior output is read.
         unsafe {
             let mut converted = [_mm512_setzero_si512(); 16];
-            for half in 0..input_bytes / 16 {
+            for (block, map) in maps.iter().enumerate() {
                 let rows: [__m512i; 16] = std::array::from_fn(|i| {
                     if input_bytes == 16 {
                         _mm512_loadu_si512(bytes.add(64 * i).cast())
-                    } else {
+                    } else if input_bytes == 32 {
                         // Two loads contain the two halves of four 32-byte
                         // rows. Separate equal halves into four 128-bit lanes.
                         let lo = _mm512_loadu_si512(bytes.add(128 * i).cast());
                         let hi = _mm512_loadu_si512(bytes.add(128 * i + 64).cast());
-                        separate(lo, hi, half == 1)
+                        separate(lo, hi, block == 1)
+                    } else {
+                        // Keep a lane per row as the stride grows, loading
+                        // just the current 16-byte block from each row.
+                        let first = bytes.add(4 * i * input_bytes + 16 * block);
+                        let load = |row| _mm_loadu_si128(first.add(row * input_bytes).cast());
+                        let lanes = _mm512_castsi128_si512(load(0));
+                        let lanes = _mm512_inserti32x4::<1>(lanes, load(1));
+                        let lanes = _mm512_inserti32x4::<2>(lanes, load(2));
+                        _mm512_inserti32x4::<3>(lanes, load(3))
                     }
                 });
-                let planes = transpose(rows);
-                // Four independent result registers keep the 16 source planes
-                // live without requiring 16 simultaneous result accumulators.
-                for group in (0..16).step_by(4) {
-                    let mut r0 = converted[group];
-                    let mut r1 = converted[group + 1];
-                    let mut r2 = converted[group + 2];
-                    let mut r3 = converted[group + 3];
-                    for input in 0..16 {
-                        let value = planes[input];
-                        r0 = _mm512_xor_si512(
-                            r0,
-                            _mm512_gf2p8affine_epi64_epi8::<0>(
-                                value,
-                                _mm512_set1_epi64(maps[half][group][input] as i64),
-                            ),
-                        );
-                        r1 = _mm512_xor_si512(
-                            r1,
-                            _mm512_gf2p8affine_epi64_epi8::<0>(
-                                value,
-                                _mm512_set1_epi64(maps[half][group + 1][input] as i64),
-                            ),
-                        );
-                        r2 = _mm512_xor_si512(
-                            r2,
-                            _mm512_gf2p8affine_epi64_epi8::<0>(
-                                value,
-                                _mm512_set1_epi64(maps[half][group + 2][input] as i64),
-                            ),
-                        );
-                        r3 = _mm512_xor_si512(
-                            r3,
-                            _mm512_gf2p8affine_epi64_epi8::<0>(
-                                value,
-                                _mm512_set1_epi64(maps[half][group + 3][input] as i64),
-                            ),
-                        );
-                    }
-                    converted[group] = r0;
-                    converted[group + 1] = r1;
-                    converted[group + 2] = r2;
-                    converted[group + 3] = r3;
-                }
+                add_plane_map(&transpose_16x16_byte_lanes(rows), map, &mut converted);
             }
-            let rows = transpose(converted);
+            let rows = transpose_16x16_byte_lanes(converted);
             let shift = _mm512_set_epi64(
                 constant.hi as i64,
                 constant.lo as i64,
@@ -272,7 +524,7 @@ mod native {
         bytes: &[u8],
         input_bytes: usize,
         basis: &[F128],
-        maps: &Matrices,
+        maps: &[MatrixBlock],
         constant: F128,
         a: &mut [MaybeUninit<F128>],
         b: &mut [MaybeUninit<F128>],
@@ -316,7 +568,7 @@ mod native {
         bytes: &[u8],
         input_bytes: usize,
         basis: &[F128],
-        maps: &Matrices,
+        maps: &[MatrixBlock],
         constant: F128,
         out: &mut [MaybeUninit<F128>],
     ) {
@@ -379,6 +631,47 @@ mod tests {
             })
             .collect()
     }
+
+    fn check_portable<const BYTES: usize>() {
+        let basis = basis(BYTES, 67);
+        let constant = F128::new(11, 29);
+        for rows in [0, 2, 128, 2050] {
+            let mut bytes: Vec<_> = (0..rows * BYTES)
+                .map(|i| {
+                    let x = (i as u64 + 61).wrapping_mul(0xd6e8feb86659fd93);
+                    (x ^ (x >> 35)) as u8
+                })
+                .collect();
+            if rows > 0 {
+                bytes[0..BYTES].fill(0);
+                bytes[(rows - 1) * BYTES..].fill(255);
+            }
+            let oracle = expected(&bytes, BYTES, &basis, constant);
+            let mut a = vec![MaybeUninit::new(F128::ZERO); rows / 2];
+            let mut b = vec![MaybeUninit::new(F128::ZERO); rows / 2];
+            project_portable::<BYTES>(&bytes, &basis, constant, &mut a, &mut b);
+            // SAFETY: the initialized input buffers were fully overwritten.
+            let a = unsafe { crate::kernels::initialized_f128(a) };
+            let b = unsafe { crate::kernels::initialized_f128(b) };
+            for i in 0..rows / 2 {
+                assert_eq!([a[i], b[i]], [oracle[2 * i], oracle[2 * i + 1]]);
+            }
+            if BYTES == 16 {
+                let mut values = vec![MaybeUninit::new(F128::ZERO); rows];
+                project_dense_portable(&bytes, &basis, constant, &mut values);
+                // SAFETY: all rows of the initialized buffer were overwritten.
+                let values = unsafe { crate::kernels::initialized_f128(values) };
+                assert_eq!(values, oracle);
+            }
+        }
+    }
+
+    #[test]
+    fn packed_portable_projection_matches_reference_row_order() {
+        check_portable::<16>();
+        check_portable::<32>();
+    }
+
     fn check(bytes: &[u8], input_bytes: usize, basis: &[F128], constant: F128) {
         let rows = bytes.len() / input_bytes;
         assert_eq!(rows % 2, 0);
@@ -398,12 +691,16 @@ mod tests {
         let rows = bytes.len() / input_bytes;
         let sentinel = F128::new(0x1234_abcd, 0x9876_5432);
         let mut guarded = vec![MaybeUninit::new(sentinel); rows + 2];
+        let mut parents = rows
+            .is_multiple_of(2)
+            .then(|| vec![MaybeUninit::new(sentinel); rows / 2 + 2]);
         assert!(project_dense(
             bytes,
             input_bytes,
             basis,
             constant,
             &mut guarded[1..rows + 1],
+            parents.as_mut().map(|values| &mut values[1..rows / 2 + 1]),
         ));
         // SAFETY: sentinels were initialized on creation, and successful
         // project_dense initialized every interior output slot.
@@ -412,6 +709,16 @@ mod tests {
         assert_eq!(guarded[rows + 1], sentinel);
         let actual = &guarded[1..rows + 1];
         assert_eq!(actual, expected(bytes, input_bytes, basis, constant));
+        if let Some(parents) = parents {
+            // SAFETY: the projection initialized the parents and both guards
+            // were initialized on creation.
+            let parents = unsafe { crate::kernels::initialized_f128(parents) };
+            assert_eq!(parents[0], sentinel);
+            assert_eq!(parents[rows / 2 + 1], sentinel);
+            for (&parent, pair) in parents[1..rows / 2 + 1].iter().zip(actual.chunks_exact(2)) {
+                assert_eq!(parent, pair[0] * pair[1]);
+            }
+        }
         actual.to_vec()
     }
 
@@ -444,7 +751,8 @@ mod tests {
         }
         for input_bytes in [16, 32] {
             for rows in [
-                0usize, 1, 2, 7, 31, 32, 33, 63, 64, 65, 127, 128, 129, 2047, 2048, 2049, 4097,
+                0usize, 1, 2, 7, 31, 32, 33, 63, 64, 65, 127, 128, 129, 2047, 2048, 2049, 2050,
+                4097, 4098,
             ] {
                 let bytes: Vec<_> = (0..rows * input_bytes)
                     .map(|i| {
@@ -573,7 +881,7 @@ mod tests {
                     // x=0/1 select an individual column. These challenges are
                     // excluded by the protocol, but stress zero matrix halves.
                     for x in [F128::ZERO, F128::ONE, F128::new(19, 37)] {
-                        let rho = domain.packing(x);
+                        let (rho, _) = domain.packing_and_vanishing(x);
                         assert_eq!(rho[0] + rho[1], F128::ONE);
                         let basis: Vec<_> = rho.iter().flat_map(|&weight| {
                             field.base.basis().iter().map(move |&b| b * weight)
@@ -634,6 +942,7 @@ mod tests {
                 &vec![F128::ZERO; basis_len],
                 F128::ZERO,
                 &mut out,
+                None,
             ));
             // SAFETY: outputs were initialized with sentinels and failed
             // dispatch must not have changed any of them.
@@ -675,7 +984,7 @@ mod tests {
         if !available() {
             return;
         }
-        for input_bytes in [16, 32] {
+        for input_bytes in [16, 32, 64, 128] {
             let basis = basis(input_bytes, 31);
             let mut bytes = vec![0u8; 2 * input_bytes * 8 * input_bytes];
             for bit in 0..input_bytes * 8 {
@@ -692,7 +1001,7 @@ mod tests {
         if !available() {
             return;
         }
-        for input_bytes in [16, 32] {
+        for input_bytes in [16, 32, 64, 128] {
             for pairs in [
                 0usize, 1, 7, 15, 16, 31, 32, 33, 63, 64, 65, 1023, 1024, 1025,
             ] {
@@ -720,6 +1029,20 @@ mod tests {
                 &vec![F128::ONE; 8 * input_bytes],
                 F128::ZERO,
             );
+        }
+    }
+
+    #[test]
+    fn packed_projection_gfni_wide_rows_match_scalar() {
+        if !available() {
+            return;
+        }
+        for input_bytes in [256, 512, 1024] {
+            let basis = basis(input_bytes, 97);
+            let bytes: Vec<_> = (0..130 * input_bytes)
+                .map(|i| (i as u64).wrapping_mul(0xd6e8feb86659fd93).rotate_left(17) as u8)
+                .collect();
+            check(&bytes, input_bytes, &basis, F128::new(19, 37));
         }
     }
 

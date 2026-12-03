@@ -7,6 +7,7 @@ use flock_field::{F128, F256Unreduced};
 pub(super) enum Kernel {
     Baseline,
     Gfni,
+    #[cfg(test)]
     Tower,
 }
 
@@ -28,6 +29,7 @@ pub(super) struct Plan<'a> {
     field: &'a FastField,
     weights: &'a [F128],
     kernel: Kernel,
+    #[cfg(test)]
     tower: Option<super::aggregate_tower::Weights>,
 }
 
@@ -38,21 +40,11 @@ impl<'a> Plan<'a> {
         field: &'a FastField,
         weights: &'a [F128],
     ) -> Self {
-        let kernel = match std::env::var("MIKROS_PACKED_AGGREGATE").as_deref() {
-            Ok("gfni") => Kernel::Gfni,
-            Ok("tower") => Kernel::Tower,
-            Ok("baseline") => Kernel::Baseline,
-            Ok("auto") | Err(_) => {
-                // The native probe covers all four K32 coefficient shapes.
-                // Keep tiny equality blocks on the original implementation;
-                // GFNI's scalar bit-linear tail is not useful below one tile.
-                if weights.len() >= 64 {
-                    Kernel::Gfni
-                } else {
-                    Kernel::Baseline
-                }
-            }
-            Ok(value) => panic!("unsupported MIKROS_PACKED_AGGREGATE={value}"),
+        // GFNI's scalar bit-linear tail is not useful below one tile.
+        let kernel = if weights.len() >= 64 {
+            Kernel::Gfni
+        } else {
+            Kernel::Baseline
         };
         Self::with_kernel(polys, columns, field, weights, kernel)
     }
@@ -64,6 +56,7 @@ impl<'a> Plan<'a> {
         weights: &'a [F128],
         kernel: Kernel,
     ) -> Self {
+        #[cfg(test)]
         let tower = if matches!(kernel, Kernel::Tower) && polys.bits == 32 && field.base.bits == 32
         {
             super::aggregate_tower::prepare(weights)
@@ -76,6 +69,7 @@ impl<'a> Plan<'a> {
             field,
             weights,
             kernel,
+            #[cfg(test)]
             tower,
         }
     }
@@ -97,6 +91,7 @@ impl<'a> Plan<'a> {
                         return result;
                     }
                 }
+                #[cfg(test)]
                 Kernel::Tower => {
                     if let Some(weights) = &self.tower {
                         return super::aggregate_tower::block(bytes, count, weights);
@@ -332,7 +327,3 @@ mod tests {
         compare(true);
     }
 }
-
-#[cfg(test)]
-#[path = "aggregate_bench.rs"]
-mod bench;

@@ -67,7 +67,7 @@ use rayon::prelude::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    bits::transpose_8x8_bits,
+    bits::{transpose_8_u64s_to_64_bytes, transpose_8x8_bits},
     challenger::Challenger,
     field::{F128, F256},
     pcs::{
@@ -77,6 +77,15 @@ use crate::{
     scratch::take_f128,
     zerocheck::{PaddingSpec, multilinear::lagrange_weights_naive, univariate_skip::build_eq},
 };
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+mod gfni;
 
 #[cfg(test)]
 std::thread_local! {
@@ -1037,60 +1046,8 @@ pub fn fold_1b_rows_split(
                 if skip_zero && e.is_zero() {
                     return acc;
                 }
-                let mut inner = [F128::ZERO; 128];
                 let base_chunk = i_hi * chunks_per_block;
-                for c in 0..chunks_per_block {
-                    // Same per-chunk skip predicate as the materialized kernel,
-                    // evaluated at the identical global chunk index — so the two
-                    // touch the exact same set of chunks.
-                    if skip.skip(base_chunk + c) {
-                        continue;
-                    }
-                    let m_chunk = &w_block[c * 16..c * 16 + 16];
-                    let [tbl0, tbl1, tbl2, tbl3] = &tables[c];
-
-                    let mut m_bytes = [[0u8; 16]; 16];
-                    for (e, slot) in m_bytes.iter_mut().enumerate() {
-                        slot[..8].copy_from_slice(&m_chunk[e].lo.to_le_bytes());
-                        slot[8..].copy_from_slice(&m_chunk[e].hi.to_le_bytes());
-                    }
-
-                    for r_byte in 0..16 {
-                        let lo8: u64 = (m_bytes[0][r_byte] as u64)
-                            | ((m_bytes[1][r_byte] as u64) << 8)
-                            | ((m_bytes[2][r_byte] as u64) << 16)
-                            | ((m_bytes[3][r_byte] as u64) << 24)
-                            | ((m_bytes[4][r_byte] as u64) << 32)
-                            | ((m_bytes[5][r_byte] as u64) << 40)
-                            | ((m_bytes[6][r_byte] as u64) << 48)
-                            | ((m_bytes[7][r_byte] as u64) << 56);
-                        let hi8: u64 = (m_bytes[8][r_byte] as u64)
-                            | ((m_bytes[9][r_byte] as u64) << 8)
-                            | ((m_bytes[10][r_byte] as u64) << 16)
-                            | ((m_bytes[11][r_byte] as u64) << 24)
-                            | ((m_bytes[12][r_byte] as u64) << 32)
-                            | ((m_bytes[13][r_byte] as u64) << 40)
-                            | ((m_bytes[14][r_byte] as u64) << 48)
-                            | ((m_bytes[15][r_byte] as u64) << 56);
-                        let tlo = transpose_8x8_bits(lo8).to_le_bytes();
-                        let thi = transpose_8x8_bits(hi8).to_le_bytes();
-                        let base = r_byte * 8;
-                        for p in 0..8 {
-                            let m_lo = tlo[p];
-                            let m_hi = thi[p];
-                            inner[base + p] += tbl0[(m_lo & 0x0F) as usize]
-                                + tbl1[(m_lo >> 4) as usize]
-                                + tbl2[(m_hi & 0x0F) as usize]
-                                + tbl3[(m_hi >> 4) as usize];
-                        }
-                    }
-                }
-                // Outer: scale this block's length-128 partial by eq_hi[i_hi].
-                // `e · (Σ eq_lo·bit) = Σ (e·eq_lo)·bit` distributes exactly, so
-                // each term equals the materialized `t[i] = eq_lo·eq_hi` term.
-                for r in 0..n {
-                    acc[r] += e * inner[r];
-                }
+                fold_single_live_block(w_block, &tables, skip, base_chunk, e, &mut acc);
                 acc
             },
         )
@@ -1105,13 +1062,98 @@ pub fn fold_1b_rows_split(
         )
 }
 
+/// Fold the even and odd packed words against the same factored weight tensor.
+///
+/// The two returned column banks are the bit-plane evaluations of
+/// `words[2*i]` and `words[2*i+1]`, respectively, both with coefficient
+/// `eq_hi[i / eq_lo.len()] * eq_lo[i % eq_lo.len()]`. The layout must be dense.
+pub fn fold_1b_rows_split_interleaved_2way(
+    words: &[F128],
+    eq_lo: &[F128],
+    eq_hi: &[F128],
+) -> (Vec<F128>, Vec<F128>) {
+    assert!(eq_lo.len().is_power_of_two() && eq_hi.len().is_power_of_two());
+    assert_eq!(words.len() / 2, eq_lo.len() * eq_hi.len());
+    assert!(words.len().is_multiple_of(2));
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "gfni"
+    ))]
+    if eq_lo.len() >= 32 && std::env::var_os("FLOCK_NO_GFNI_BITBANKS").is_none() {
+        return gfni::fold_interleaved(words, eq_lo, eq_hi, zero_weight_block_skip_enabled());
+    }
+    fold_interleaved_portable(words, eq_lo, eq_hi)
+}
+
+/// Contract all bit columns of dense rows in their original word order.
+/// Returns `None` when the native backend or row shape is unavailable.
+pub fn fold_1b_rows_split_strided(
+    words: &[F128],
+    words_per_row: usize,
+    eq_lo: &[F128],
+    eq_hi: &[F128],
+) -> Option<Vec<F128>> {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "gfni"
+    ))]
+    if matches!(words_per_row, 2 | 4 | 8 | 16 | 32 | 64)
+        && eq_lo.len() >= 32
+        && eq_lo.len().is_power_of_two()
+        && eq_hi.len().is_power_of_two()
+        && words_per_row.checked_mul(eq_lo.len()).and_then(|n| n.checked_mul(eq_hi.len()))
+            == Some(words.len())
+        && std::env::var_os("FLOCK_NO_GFNI_BITBANKS").is_none()
+    {
+        return Some(gfni::fold_strided(words, words_per_row, eq_lo, eq_hi));
+    }
+    let _ = (words, words_per_row, eq_lo, eq_hi);
+    None
+}
+
+fn fold_interleaved_portable(
+    words: &[F128],
+    eq_lo: &[F128],
+    eq_hi: &[F128],
+) -> (Vec<F128>, Vec<F128>) {
+    let n = words.len() / 2;
+    let mut even = Vec::with_capacity(n);
+    let mut odd = Vec::with_capacity(n);
+    for pair in words.chunks_exact(2) {
+        even.push(pair[0]);
+        odd.push(pair[1]);
+    }
+    if eq_lo.len() >= 16 {
+        let padding = PaddingSpec::dense(n.ilog2() as usize + LOG_PACKING);
+        (
+            fold_1b_rows_split(&even, eq_lo, eq_hi, &padding),
+            fold_1b_rows_split(&odd, eq_lo, eq_hi, &padding),
+        )
+    } else {
+        let weights: Vec<_> = eq_hi
+            .iter()
+            .flat_map(|&hi| eq_lo.iter().map(move |&lo| lo * hi))
+            .collect();
+        (
+            fold_1b_rows_naive(&even, &weights),
+            fold_1b_rows_naive(&odd, &weights),
+        )
+    }
+}
+
 /// Two-claim variant of [`fold_1b_rows_split`] with stack-allocated per-claim
 /// inner accumulators. The common batched case (exactly 2 dense claims, e.g.
 /// `[ab, c]` or `[ab, c]` alongside a sparse chain claim) hits this fast path.
 ///
 /// Cross-claim sharing per chunk:
 ///   * one streaming read of the 16 packed_witness entries
-///   * one bit transpose ([`transpose_8x8_bits`])
+///   * one bit transpose shared by both sets of subset-sum tables
 ///   * per-claim subset-sum table lookups + per-claim inner accumulator update
 ///
 /// Per-claim outputs are **byte-identical** to calling [`fold_1b_rows_split`]
@@ -1226,42 +1268,14 @@ pub fn fold_1b_rows_split_2way(
                 let [t0a, t0b, t0c, t0d] = &tables_0[c];
                 let [t1a, t1b, t1c, t1d] = &tables_1[c];
 
-                let mut m_bytes = [[0u8; 16]; 16];
-                for (e, slot) in m_bytes.iter_mut().enumerate() {
-                    slot[..8].copy_from_slice(&m_chunk[e].lo.to_le_bytes());
-                    slot[8..].copy_from_slice(&m_chunk[e].hi.to_le_bytes());
-                }
-
-                for r_byte in 0..16 {
-                    let lo8: u64 = (m_bytes[0][r_byte] as u64)
-                        | ((m_bytes[1][r_byte] as u64) << 8)
-                        | ((m_bytes[2][r_byte] as u64) << 16)
-                        | ((m_bytes[3][r_byte] as u64) << 24)
-                        | ((m_bytes[4][r_byte] as u64) << 32)
-                        | ((m_bytes[5][r_byte] as u64) << 40)
-                        | ((m_bytes[6][r_byte] as u64) << 48)
-                        | ((m_bytes[7][r_byte] as u64) << 56);
-                    let hi8: u64 = (m_bytes[8][r_byte] as u64)
-                        | ((m_bytes[9][r_byte] as u64) << 8)
-                        | ((m_bytes[10][r_byte] as u64) << 16)
-                        | ((m_bytes[11][r_byte] as u64) << 24)
-                        | ((m_bytes[12][r_byte] as u64) << 32)
-                        | ((m_bytes[13][r_byte] as u64) << 40)
-                        | ((m_bytes[14][r_byte] as u64) << 48)
-                        | ((m_bytes[15][r_byte] as u64) << 56);
-                    let tlo = transpose_8x8_bits(lo8).to_le_bytes();
-                    let thi = transpose_8x8_bits(hi8).to_le_bytes();
-                    let base = r_byte * 8;
-                    for p in 0..8 {
-                        let m_lo = tlo[p];
-                        let m_hi = thi[p];
-                        let i_lo4 = (m_lo & 0x0F) as usize;
-                        let i_hi4 = (m_lo >> 4) as usize;
-                        let i_lo4h = (m_hi & 0x0F) as usize;
-                        let i_hi4h = (m_hi >> 4) as usize;
-                        inner0[base + p] += t0a[i_lo4] + t0b[i_hi4] + t0c[i_lo4h] + t0d[i_hi4h];
-                        inner1[base + p] += t1a[i_lo4] + t1b[i_hi4] + t1c[i_lo4h] + t1d[i_hi4h];
-                    }
+                let [low, high] = transpose_packed_chunk(m_chunk);
+                for (bit, (m_lo, m_hi)) in low.into_iter().zip(high).enumerate() {
+                    let i_lo4 = (m_lo & 0x0F) as usize;
+                    let i_hi4 = (m_lo >> 4) as usize;
+                    let i_lo4h = (m_hi & 0x0F) as usize;
+                    let i_hi4h = (m_hi >> 4) as usize;
+                    inner0[bit] += t0a[i_lo4] + t0b[i_hi4] + t0c[i_lo4h] + t0d[i_hi4h];
+                    inner1[bit] += t1a[i_lo4] + t1b[i_hi4] + t1c[i_lo4h] + t1d[i_hi4h];
                 }
             }
             for r in 0..n {
@@ -1279,9 +1293,49 @@ pub fn fold_1b_rows_split_2way(
         })
 }
 
-/// One live half of a two-claim block. Keep the ordinary two-live-claim loop
-/// unchanged; this helper is entered only after the other public weight was
-/// proved zero. Tables and global padding indices are reused without rebuilding.
+/// For each bit index, form one byte mask per eight-word group. Within a mask
+/// the low bit corresponds to the first word in the group.
+#[inline(always)]
+fn transpose_packed_chunk(words: &[F128]) -> [[u8; 128]; 2] {
+    debug_assert_eq!(words.len(), 16);
+    std::array::from_fn(|group| {
+        let words = &words[group * 8..(group + 1) * 8];
+        let mut masks = [0u8; 128];
+        if cfg!(any(
+            target_arch = "aarch64",
+            all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vbmi"
+            )
+        )) {
+            let low = std::array::from_fn(|lane| words[lane].lo.to_le());
+            let high = std::array::from_fn(|lane| words[lane].hi.to_le());
+            transpose_8_u64s_to_64_bytes(&low, &mut masks[..64]);
+            transpose_8_u64s_to_64_bytes(&high, &mut masks[64..]);
+        } else {
+            // Keep the SWAR transform on hosts without the vector kernel.
+            let bytes: [[u8; 16]; 8] = std::array::from_fn(|lane| {
+                let mut bytes = [0; 16];
+                bytes[..8].copy_from_slice(&words[lane].lo.to_le_bytes());
+                bytes[8..].copy_from_slice(&words[lane].hi.to_le_bytes());
+                bytes
+            });
+            for (byte, out) in masks.chunks_exact_mut(8).enumerate() {
+                let packed = bytes.iter().enumerate().fold(0u64, |acc, (lane, row)| {
+                    acc | (u64::from(row[byte]) << (8 * lane))
+                });
+                out.copy_from_slice(&transpose_8x8_bits(packed).to_le_bytes());
+            }
+        }
+        masks
+    })
+}
+
+/// Fold a block for one claim using its precomputed tables and the global
+/// padding indices. The outer tensor factor scales the result once.
+#[inline]
 fn fold_single_live_block(
     words: &[F128],
     tables: &[[[F128; 16]; 4]],
@@ -1296,36 +1350,12 @@ fn fold_single_live_block(
             continue;
         }
         let m_chunk = &words[c * 16..c * 16 + 16];
-        let mut m_bytes = [[0u8; 16]; 16];
-        for (e, slot) in m_bytes.iter_mut().enumerate() {
-            slot[..8].copy_from_slice(&m_chunk[e].lo.to_le_bytes());
-            slot[8..].copy_from_slice(&m_chunk[e].hi.to_le_bytes());
-        }
-        for r_byte in 0..16 {
-            let lo8 = (m_bytes[0][r_byte] as u64)
-                | ((m_bytes[1][r_byte] as u64) << 8)
-                | ((m_bytes[2][r_byte] as u64) << 16)
-                | ((m_bytes[3][r_byte] as u64) << 24)
-                | ((m_bytes[4][r_byte] as u64) << 32)
-                | ((m_bytes[5][r_byte] as u64) << 40)
-                | ((m_bytes[6][r_byte] as u64) << 48)
-                | ((m_bytes[7][r_byte] as u64) << 56);
-            let hi8 = (m_bytes[8][r_byte] as u64)
-                | ((m_bytes[9][r_byte] as u64) << 8)
-                | ((m_bytes[10][r_byte] as u64) << 16)
-                | ((m_bytes[11][r_byte] as u64) << 24)
-                | ((m_bytes[12][r_byte] as u64) << 32)
-                | ((m_bytes[13][r_byte] as u64) << 40)
-                | ((m_bytes[14][r_byte] as u64) << 48)
-                | ((m_bytes[15][r_byte] as u64) << 56);
-            let tlo = transpose_8x8_bits(lo8).to_le_bytes();
-            let thi = transpose_8x8_bits(hi8).to_le_bytes();
-            for p in 0..8 {
-                inner[r_byte * 8 + p] += tbl0[(tlo[p] & 0x0F) as usize]
-                    + tbl1[(tlo[p] >> 4) as usize]
-                    + tbl2[(thi[p] & 0x0F) as usize]
-                    + tbl3[(thi[p] >> 4) as usize];
-            }
+        let [low, high] = transpose_packed_chunk(m_chunk);
+        for (bit, (m_lo, m_hi)) in low.into_iter().zip(high).enumerate() {
+            inner[bit] += tbl0[(m_lo & 0x0F) as usize]
+                + tbl1[(m_lo >> 4) as usize]
+                + tbl2[(m_hi & 0x0F) as usize]
+                + tbl3[(m_hi >> 4) as usize];
         }
     }
     for (dst, value) in acc.iter_mut().zip(inner) {
@@ -3149,6 +3179,67 @@ mod tests {
         test_rng::Rng,
         zerocheck::{multilinear::lagrange_weights_naive, univariate_skip::build_eq},
     };
+
+    #[test]
+    fn split_fold_transpose_matches_packed_bit_coordinates() {
+        let mut rng = Rng::new(0xBA5E_0128);
+        for _ in 0..32 {
+            let words: [F128; 16] = std::array::from_fn(|_| rng.f128());
+            let masks = super::transpose_packed_chunk(&words);
+            for (group, masks) in masks.iter().enumerate() {
+                for (bit, &mask) in masks.iter().enumerate() {
+                    for lane in 0..8 {
+                        let word = words[group * 8 + lane];
+                        let value = if bit < 64 {
+                            word.lo >> bit
+                        } else {
+                            word.hi >> (bit - 64)
+                        };
+                        assert_eq!(u64::from((mask >> lane) & 1), value & 1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interleaved_split_fold_matches_two_naive_folds() {
+        let mut rng = Rng::new(0xB17B_AA45);
+        for log_low in [0, 4, 5, 8] {
+            let eq_lo: Vec<_> = (0..1 << log_low).map(|_| rng.f128()).collect();
+            let eq_hi = [F128::ZERO, rng.f128(), F128::ONE, rng.f128()];
+            let weights: Vec<_> = eq_hi
+                .iter()
+                .flat_map(|&hi| eq_lo.iter().map(move |&lo| hi * lo))
+                .collect();
+            let words: Vec<_> = (0..2 * weights.len()).map(|_| rng.f128()).collect();
+            let even: Vec<_> = words.iter().step_by(2).copied().collect();
+            let odd: Vec<_> = words.iter().skip(1).step_by(2).copied().collect();
+            let expected = (
+                fold_1b_rows_naive(&even, &weights),
+                fold_1b_rows_naive(&odd, &weights),
+            );
+            assert_eq!(
+                super::fold_1b_rows_split_interleaved_2way(&words, &eq_lo, &eq_hi),
+                expected
+            );
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vbmi",
+                target_feature = "gfni"
+            ))]
+            if log_low >= 4 {
+                for skip_zero in [false, true] {
+                    assert_eq!(
+                        super::gfni::fold_interleaved(&words, &eq_lo, &eq_hi, skip_zero),
+                        expected
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn weighted_succinct_preserves_skip64_transcript_and_rejects_bad_columns() {

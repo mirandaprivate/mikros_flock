@@ -3,6 +3,8 @@ use core::arch::x86_64::{
     _mm_xor_si128, _mm512_bslli_epi128, _mm512_clmulepi64_epi128, _mm512_extracti32x4_epi32,
     _mm512_loadu_si512, _mm512_set_epi64, _mm512_setzero_si512, _mm512_xor_si512,
 };
+#[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+use core::arch::x86_64::{_mm512_shuffle_epi32, _mm512_ternarylogic_epi64};
 
 use crate::gf2_128::{F128, F256Unreduced, ghash_reduce};
 
@@ -361,6 +363,33 @@ impl WideGhashX4 {
             _mm512_clmulepi64_epi128::<0x10>(x, y),
         );
         self.mid = _mm512_xor_si512(self.mid, m);
+    }
+
+    /// Accumulate with three CLMULs per lane. `y_xor` contains the XOR of
+    /// the two limbs of `y` in the low limb of each lane, reusable across dots.
+    /// Use this method exclusively on this accumulator and finish with
+    /// `fold_karatsuba` to recover the cross terms.
+    ///
+    /// # Safety
+    /// Requires `avx512f` and `vpclmulqdq`.
+    #[inline]
+    #[target_feature(enable = "avx512f,vpclmulqdq")]
+    pub unsafe fn mul_acc_karatsuba(&mut self, x: __m512i, y: __m512i, y_xor: __m512i) {
+        let x_xor = _mm512_xor_si512(x, _mm512_shuffle_epi32::<0x4e>(x));
+        self.lo = _mm512_xor_si512(self.lo, _mm512_clmulepi64_epi128::<0x00>(x, y));
+        self.hi = _mm512_xor_si512(self.hi, _mm512_clmulepi64_epi128::<0x11>(x, y));
+        self.mid = _mm512_xor_si512(self.mid, _mm512_clmulepi64_epi128::<0x00>(x_xor, y_xor));
+    }
+
+    /// Finish an accumulator populated with `mul_acc_karatsuba`.
+    ///
+    /// # Safety
+    /// Requires `avx512f` and `sse4.1`.
+    #[inline]
+    #[target_feature(enable = "avx512f,sse4.1")]
+    pub unsafe fn fold_karatsuba(mut self) -> F256Unreduced {
+        self.mid = _mm512_ternarylogic_epi64::<0x96>(self.lo, self.hi, self.mid);
+        unsafe { self.fold() }
     }
 
     /// Horizontally XOR the 4 lanes and assemble a scalar `F256Unreduced`

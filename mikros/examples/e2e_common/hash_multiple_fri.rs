@@ -158,7 +158,8 @@ pub fn prove(
     event("online_packed_opening_reduction");
     let t = Instant::now();
     let mut och = GrindingChallenger::prover(ch);
-    let (opening, terminal) = mikros::packed_opening::prove(&[(&owned_z, &queries)], &mut och)?;
+    let (opening, terminal) =
+        mikros::packed_opening::prove_with_direct(&[(&owned_z, &queries)], &mut och)?;
     let opening_grinding_ms = och.grinding_ms();
     let (mut ch, opening_nonces) = och.finish()?;
     let packed_opening_ms = ms(t);
@@ -180,6 +181,8 @@ pub fn prove(
         "pcs_open_ms":packed_opening_ms+witness_pcs_open_ms,
         "piop_grinding_ms":piop_grinding_ms,"opening_grinding_ms":opening_grinding_ms,
         "source_claims":source_claims,"witness_claims":source_claims,
+        "packed_opening_column_messages":opening.columns.len(),
+        "packed_opening_direct_claims":source_claims-opening.columns.len(),
         "public_io_blocks":io.blocks.len(),"pcs_claims":1,"inner_openings":1,
         "witness_pcs_proof_bytes":witness_pcs_proof_bytes,"recommit_ms":0.0,
         "piop_blake3":piop_blake3,"terminal_claims_blake3":terminal_claims_blake3,
@@ -487,6 +490,8 @@ mod tests {
         assert_eq!(prover.sample_f128_vec(4), verifier.sample_f128_vec(4));
         assert_eq!(times["pcs_claims"], 1);
         assert_eq!(times["source_claims"], 6);
+        assert_eq!(times["packed_opening_direct_claims"], 4);
+        assert_eq!(times["packed_opening_column_messages"], 2);
         assert_eq!(times["recommit_ms"], 0.0);
         assert_eq!(
             tamper(
@@ -511,6 +516,42 @@ mod tests {
         };
         let changed_io =
             super::super::hash_mikros::public_io(&changed_view, &[0], &bindings).unwrap();
+        use super::super::hash_multiple_sparse_fri as sparse;
+        let ab = [&r1cs.a_0, &r1cs.b_0];
+        let mut sparse_setup = sparse::Setup::new(&view, ab).unwrap();
+        for _ in 0..2 {
+            sparse_setup.refresh_static_caches().unwrap();
+            let (proof, timings, mut prover) = sparse::prove(
+                HashKind::Sha256,
+                &view,
+                ab,
+                &witness,
+                &io,
+                &mut sparse_setup,
+            )
+            .unwrap();
+            let decoded = bincode::deserialize(&bincode::serialize(&proof).unwrap()).unwrap();
+            let mut verifier =
+                sparse::verify(HashKind::Sha256, &view, &io, &sparse_setup.vk, &decoded).unwrap();
+            assert_eq!(prover.sample_f128_vec(4), verifier.sample_f128_vec(4));
+            assert_eq!(timings["pcs_claims"], 5);
+            assert_eq!(
+                sparse::tamper(HashKind::Sha256, &view, &io, &sparse_setup.vk, &decoded)
+                    .unwrap()
+                    .len(),
+                13
+            );
+            assert!(
+                sparse::verify(
+                    HashKind::Sha256,
+                    &changed_view,
+                    &changed_io,
+                    &sparse_setup.vk,
+                    &decoded
+                )
+                .is_err()
+            );
+        }
         assert!(
             verify(
                 HashKind::Sha256,

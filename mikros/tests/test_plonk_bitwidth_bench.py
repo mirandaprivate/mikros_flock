@@ -81,7 +81,7 @@ class PlonkBitwidthBenchTests(unittest.TestCase):
         self.assertEqual(bench.packing_geometry(26, 16)["copy_kappa"], 2)
         expected = {32: (4, 64, 2, 128, "packed", 1 << 26, 1 << 27),
                     64: (2, 128, 1, 128, "unpacked_f128", 1 << 27, 1 << 28),
-                    128: (1, 256, 1, 256, "unpacked_f256", 1 << 28, 1 << 29)}
+                    128: (1, 256, 1, 128, "randomized_f128", 1 << 28, 1 << 29)}
         for bits, shape in expected.items():
             geometry = bench.packing_geometry(26, bits)
             self.assertEqual(tuple(geometry[key] for key in ("kappa", "tag_bits", "copy_kappa", "copy_field_bits",
@@ -120,7 +120,7 @@ class PlonkBitwidthBenchTests(unittest.TestCase):
             bench.parse_worker(encoded(rows), options(), 1, 2048)
 
     def test_wide_copy_fields_and_two_native_pcs_terminals(self):
-        for bits, mode in ((32, "packed"), (64, "unpacked_f128"), (128, "unpacked_f256")):
+        for bits, mode in ((32, "packed"), (64, "unpacked_f128"), (128, "randomized_f128")):
             rows = records(bits)
             for row in rows[1:]:
                 row["piop_grinding_ms"].update(copy_ms=0, copy_initial_ms=0)
@@ -228,7 +228,7 @@ class PlonkBitwidthBenchTests(unittest.TestCase):
             self.assertIn("not the complete E2E prover time", text)
             self.assertIn("PCS grinding remains included", text)
             self.assertIn("Verifier phases", text)
-            self.assertIn("unpacked_f256", text)
+            self.assertIn("randomized_f128", text)
             self.assertIn("ordinary ProductGKR", text)
             self.assertIn("two native PCS terminals", text)
             self.assertIn("witness generation and input-layout preparation are offline", text)
