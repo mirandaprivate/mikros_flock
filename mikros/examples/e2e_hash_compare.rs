@@ -1,5 +1,5 @@
 //! Matched native hash workloads: one call or 256 independent calls.
-//! Run each hash/system in a separate process to measure peak RSS with GNU time.
+//! Run each hash/system in a separate process to measure whole-process peak RSS.
 #![recursion_limit = "256"]
 #![allow(dead_code)]
 #[path = "e2e_common/mod.rs"]
@@ -563,7 +563,7 @@ pub(crate) fn run_with_args(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             "arithmetization":if is_single_plonk{"binary PLONK"}else if multiple_fri.is_some() || sparse_fri.is_some(){"binary packed R1CS"}else{"native R1CS"},
             "permutation_proof":if is_single_plonk{if o.wiring=="public" {"Mikros public sparse wiring inner product"}else if o.full_width_copy {"Mikros full-width F128 permutation"}else{"Mikros packed intermediate-field permutation"}}else if o.system=="flock"{"native FLOCK Product-GKR"}else{"public word cover"},
             "timing_scope":"prepared input clone excluded; online conversion, commitment, reduction, configured grinding, public I/O/wiring and selected PCS included; outer serialization/deserialization excluded; verifier separate",
-            "ram_scope":"external GNU time peak RSS of whole process including offline setup, warmup, prover and verifier",
+            "ram_scope":"external peak RSS of whole process including offline setup, warmup, prover and verifier",
             "proof_encoding":if o.system=="mikros"{"bincode full Mikros proof including commitment and PCS"}else{"bincode (Commitment, R1csProofCircuitMerged)"}
         })
     )?;

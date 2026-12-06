@@ -54,7 +54,7 @@ struct Options {
     validate: bool,
     output: PathBuf,
     hash_output_dir: Option<PathBuf>,
-    time_bin: PathBuf,
+    time_bin: Option<PathBuf>,
     binius_bin: Option<PathBuf>,
     without_binius: bool,
 }
@@ -85,7 +85,13 @@ impl Options {
             .optional::<PathBuf>("--binius-bin")?
             .map(|p| bench::output(&p));
         let mut hash_output_dir = args.optional::<PathBuf>("--hash-output-dir")?;
-        let time_bin = args.value("--time-bin", PathBuf::from("/usr/bin/time"))?;
+        let time_bin = args.optional::<PathBuf>("--time-bin")?;
+        let time_bin = if cfg!(target_os = "macos") {
+            require(time_bin.is_none(), "--time-bin requires GNU time on Linux")?;
+            None
+        } else {
+            Some(time_bin.unwrap_or_else(|| PathBuf::from("/usr/bin/time")))
+        };
         let output = args.optional::<PathBuf>("--output")?;
         args.finish()?;
         let hadamard = experiment == "hadamard";
@@ -411,7 +417,7 @@ impl Session<'_> {
             label,
             cpu: o.cpu,
             threads: o.threads,
-            time_bin: Some(&o.time_bin),
+            time_bin: o.time_bin.as_deref(),
         };
         let mut command = measure.command(executable, &args);
         command.env("FLOCK_VERIFY_THREADS", o.verify_threads().to_string());
@@ -422,7 +428,7 @@ impl Session<'_> {
         self.commands.push(json!({"name": label, "command": argv}));
         bench::write_json(&measure.path("command.json"), &json!(argv))?;
         eprintln!("[{}] {label}", o.experiment);
-        measure.run_raw(command)
+        measure.run_raw_measured(command)
     }
 
     fn hash(&mut self, hash: &str, system: &str, batch: usize, validate: bool) -> Result<Value> {
@@ -956,7 +962,8 @@ fn collect_hash(mut session: Session, hash: &str, output: &Path) -> Result<Value
     doc["measurement_scope"] = json!({
         "prover": "Online conversion, commitment, reductions, grinding and PCS openings. Offline setup and prepared-input clone excluded.",
         "verifier": "Complete verification, including matrix, public I/O and PCS checks.",
-        "ram": "Maximum GNU time peak of measurement processes, including setup through verification.",
+        "ram": format!("Maximum whole-process peak RSS measured by {}, including setup through verification.",
+            if cfg!(target_os = "macos") { "macOS wait4" } else { "GNU time" }),
         "sampling": format!("{} timed proofs after {} warmups in each of {} process(es) per system", o.reps, o.warmups, o.batches),
     });
     let per_system = json!({"measured_proofs": o.reps * o.batches, "excluded_warmups": o.warmups * o.batches,
@@ -1174,11 +1181,13 @@ pub fn run(experiment: &'static str, arguments: Vec<String>, worker: &Path) -> R
         return setup_binius(archive.as_deref());
     }
     let options = Options::parse(experiment, args)?;
-    let version = Command::new(&options.time_bin).arg("--version").output()?;
-    require(
-        version.status.success() && String::from_utf8_lossy(&version.stdout).contains("GNU"),
-        "--time-bin must be GNU time",
-    )?;
+    if let Some(time_bin) = &options.time_bin {
+        let version = Command::new(time_bin).arg("--version").output()?;
+        require(
+            version.status.success() && String::from_utf8_lossy(&version.stdout).contains("GNU"),
+            "--time-bin must be GNU time",
+        )?;
+    }
     let folder = bench::unique_dir(&bench::root().join("target/paper-results"), experiment)?;
     let make_session = |directory| Session {
         options: &options,

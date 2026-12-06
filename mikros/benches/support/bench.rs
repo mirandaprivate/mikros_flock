@@ -279,6 +279,10 @@ impl Run<'_> {
         self.run_worker(command, false)
     }
 
+    pub fn run_raw_measured(&self, command: Command) -> Result<RawMeasurement> {
+        self.run_worker(command, cfg!(target_os = "macos"))
+    }
+
     fn run_worker(&self, mut command: Command, measure_macos_rss: bool) -> Result<RawMeasurement> {
         fs::create_dir_all(self.directory)?;
         let stdout_path = self.path("jsonl");
