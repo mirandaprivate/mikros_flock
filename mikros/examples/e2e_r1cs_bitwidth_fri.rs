@@ -7,12 +7,11 @@ mod driver;
 mod fixture;
 #[path = "e2e_common/grinding.rs"]
 mod grinding;
-#[path = "e2e_plonk_bitwidth/hadamard.rs"]
-mod hadamard;
 #[path = "e2e_plonk_fri/pcs.rs"]
 mod pcs;
 
 pub use driver::run_with_args;
+use mikros::hadamard::bitwidth as hadamard;
 fn main() {
     if let Err(error) = run_with_args(std::env::args().skip(1).collect()) {
         eprintln!("Packed R1CS additive FRI failed: {error}");

@@ -1,0 +1,29 @@
+# Single-thread PIOP performance at $N = 2^{20}$
+
+Each cell reports prover time (ms)/proof size (B)/verifier time (μs)/peak RSS (MiB).
+Each cell compares the frozen paper source → current source.
+
+| Bit width | Packing factor (κ) | Inner product | Hadamard product | Permutation |
+|---:|---:|---:|---:|---:|
+| 1 | 128 | 0.232/488/10.24/3.00 → 0.226/488/10.24/3.00 | 0.817/4,580/25.35/4.36 → 0.815/4,580/25.18/4.38 | 12.908/72,536/286.24/48.00 → 12.831/72,536/284.92/48.00 |
+| 2 | 64 | 0.428/528/8.17/3.07 → 0.427/528/8.19/3.02 | 2.470/2,564/48.33/5.26 → 2.465/2,564/48.38/5.25 | 13.262/41,016/190.10/49.50 → 13.470/41,016/189.03/49.50 |
+| 4 | 32 | 0.787/560/7.34/4.50 → 0.786/560/7.32/4.50 | 3.821/1,572/19.30/6.00 → 3.885/1,572/19.32/6.00 | 15.191/27,736/152.00/53.25 → 14.842/27,736/150.80/53.25 |
+| 8 | 16 | 1.491/590/7.09/6.75 → 1.488/590/7.06/6.75 | 6.389/1,092/11.42/9.00 → 6.429/1,092/11.45/9.00 | 17.614/22,456/137.53/60.00 → 17.184/22,456/134.51/60.00 |
+| 16 | 8 | 2.902/620/6.99/12.00 → 2.902/620/7.00/12.00 | 12.679/868/9.47/14.76 → 12.774/868/9.41/14.76 | 25.470/20,568/134.12/72.00 → 31.099/20,568/132.45/72.00 |
+| 32 | 4 | 5.699/648/7.39/21.75 → 5.685/648/7.42/21.75 | 25.278/772/10.72/26.81 → 18.336/772/12.62/26.60 | 48.819/20,024/151.12/92.25 → 46.192/20,024/132.26/92.25 |
+| 64 | 2 | 12.356/672/22.67/42.00 → 12.442/672/22.08/42.00 | 49.399/740/25.94/50.64 → 23.681/740/27.82/50.86 | 53.963/19,928/136.88/123.75 → 47.156/19,928/152.87/108.18 |
+| 128 | 1 | 15.728/680/16.83/82.50 → 15.737/680/17.12/82.50 | 47.341/716/25.23/98.40 → 47.313/716/25.93/98.40 | 60.466/19,888/129.72/162.44 → 60.920/19,888/127.46/162.28 |
+
+All runs pin one worker to CPU 8. Times are medians of ten proofs, five per seed
+after two excluded warmups. Peak RSS is the median of three fresh-process readings
+taken immediately after proving. Inputs are ready before timing starts. Verification
+times cover transcript replay. Every proof passes independent source checks.
+The permutation proves equality of two untagged multisets.
+
+### Receipt comparisons
+
+The arithmetic proof receipts also bind the successor challenge. Hadamard receipts bind the terminal claims.
+
+- inner-product matched 136/136 input receipts and 136/136 proof receipts.
+- hadamard matched 136/136 input receipts and 136/136 proof receipts.
+- permutation matched 136/136 input receipts and 136/136 proof receipts.

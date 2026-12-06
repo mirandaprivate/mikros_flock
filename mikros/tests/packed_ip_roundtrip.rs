@@ -1,12 +1,12 @@
-//! Laurent packed IP checks at the deferred packed-opening boundary.
+//! Packed inner-product proof (Algorithm 1, `alg:ip`) and its terminal claims.
 
 use std::collections::VecDeque;
 
 use flock_field::{F128, test_rng::Rng};
 use flock_hash::HashKind;
 use flock_transcript::challenger::{Challenger, FsChallenger};
-use mikros::packed_ip::{
-    self, Proof, ProverScratch, check_claims, prove, prove_with_scratch, verify,
+use mikros::inner_product::packed::{
+    Proof, ProverScratch, check_claims, prove, prove_with_scratch, verify,
 };
 
 fn challenger(seed: u64) -> FsChallenger {
@@ -276,6 +276,6 @@ fn packed_ip_binds_coefficients_before_nonzero_challenge_and_accepts_one() {
         assert_eq!(p.forced, [F128::ZERO, F128::ZERO, accepted]);
         assert_eq!(p.forced, v.forced);
         assert_eq!(p.sample_f128(), v.sample_f128());
-        packed_ip::check_claims(&a, &b, 10, &claims).unwrap();
+        check_claims(&a, &b, 10, &claims).unwrap();
     }
 }

@@ -18,7 +18,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RUSTC");
     let manifest = env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory");
     let root = Path::new(&manifest).parent().expect("workspace root");
-    let crates = root.join("crates");
+    let crates = root.join("flock/crates");
     println!("cargo:rerun-if-changed={}", crates.display());
     let mut paths = Vec::new();
     collect_sources(&crates, &mut paths);
@@ -41,7 +41,7 @@ fn main() {
         .expect("write embedded Flock source inventory");
     let mikros = root.join("mikros");
     let mut paths = vec![mikros.join("Cargo.toml"), mikros.join("build.rs")];
-    for directory in ["src", "tests", "benches"] {
+    for directory in ["src", "pcs", "tests", "benches"] {
         println!(
             "cargo:rerun-if-changed={}",
             mikros.join(directory).display()

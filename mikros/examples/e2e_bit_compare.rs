@@ -91,7 +91,7 @@ enum BooleanProof {
     Flock(flock_boolean::Proof),
     Mikros {
         hadamard: mikros::Proof,
-        lincheck: mikros::e2e_lincheck::Proof,
+        lincheck: mikros::circuit::lincheck::Proof,
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -236,7 +236,7 @@ fn prove(
                         &mut ch,
                     )
                     .map_err(|e| format!("Mikros Hadamard: {e:?}"))?;
-                    let (lincheck, mut claims) = mikros::e2e_lincheck::prove(
+                    let (lincheck, mut claims) = mikros::circuit::lincheck::prove(
                         vk.r1cs.csc_lincheck_circuit(),
                         &witness.0,
                         vk.nu,
@@ -461,7 +461,7 @@ fn verify(
         (BooleanProof::Mikros { hadamard, lincheck }, System::Mikros | System::MikrosPacked) => {
             let c = mikros::verify(hadamard, vk.r1cs.m, &mut ch)
                 .map_err(|e| format!("Mikros Hadamard rejected: {e:?}"))?;
-            let mut cs = mikros::e2e_lincheck::verify(
+            let mut cs = mikros::circuit::lincheck::verify(
                 vk.r1cs.csc_lincheck_circuit(),
                 vk.nu,
                 vk.live_rows,

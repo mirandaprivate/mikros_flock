@@ -1,5 +1,11 @@
 # Binary Hadamard baselines
 
+- [`binius/`](binius/) contains the original Binius Hadamard worker and the Binius64 hash workers.
+- [`binaryspartan/`](binaryspartan/) contains the open-magnetar implementation and BinarySpartan workers.
+- [`gruen/`](gruen/) contains the Grüen benchmark workspace.
+- [`lookup-whir/`](lookup-whir/) archives the standalone Lasso and WHIR experiment.
+- [`../flock/`](../flock/) contains the FLOCK implementation and shared crates.
+
 同一三输入关系 `A[i] * B[i] - C[i] = 0`，输入是 LSB-first bit-packed F2。**`small_field_first` 直接调用本地 Plonky3 实现**。此机器的 `../mikros` 本身就是 Plonky3 checkout，没有额外的 `../mikros/Plonky3` 子目录。
 
 ## 实际调用与对照
@@ -58,7 +64,7 @@ cargo +nightly-2026-03-21 clippy --manifest-path baseline/Cargo.toml --all-targe
 cargo +nightly-2026-03-21 bench --manifest-path baseline/Cargo.toml --bench hadamard --locked --offline -- \
   --log-n 20 --runs 6 --threads 1 --systems small_field_first,dao_thaler,flock \
   --output results/plonky3/n20-1t.json
-python3 baseline/summarize.py
+cargo +nightly-2026-03-21 bench --locked -p mikros --bench plonky3_hadamard_summary
 ```
 
 `--output` 相对 `baseline/`。Flock 要求 `log_n >= 13`。所有方法共用 global Rayon 线程池、编译目标和每轮输入。每方法预热一次；三系统六次测量覆盖六种排列，保留全部样本。输入生成、输入标识、序列化和源核验在计时外。原生 verifier 中 O(log N) 的证明封装 clone 计入 verify 时间。

@@ -13,7 +13,7 @@ use flock_core::{
     product_gkr::{self, BatchedGrinding, LiveMask, ProductGkrBatchedProof},
 };
 use flock_field::F128;
-use mikros::extension_product;
+use mikros::grand_product as extension_product;
 use mikros_permutation::{
     field::SmallField,
     packed,

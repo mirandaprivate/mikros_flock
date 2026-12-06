@@ -1,5 +1,6 @@
-//! Equal-length multiset proof. Verifier output must be authenticated against
-//! both original bit oracles; merely accepting the product roots is insufficient.
+//! Permutation proof for equal-length multisets using the extension-field tree
+//! reduction of Algorithm 3 (`alg:permutation`). Authenticate the verifier's
+//! terminal claims against both original bit oracles.
 pub use crate::product_tree::{Options, Strategy, TreeStats};
 pub use crate::sumcheck::{LayerProof, TreeProof};
 use crate::{

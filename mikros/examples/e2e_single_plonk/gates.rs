@@ -1,4 +1,5 @@
-//! Single-instance PLONK gate reduction from Section 6 of the manuscript.
+//! PLONK gate checks from Algorithm 5 (`alg:single-instance-packing`). The
+//! weighted Hadamard invocations use Algorithm 2 (`alg:hadamard`).
 //! The virtual product is never committed: its selector-weighted claim is
 //! discharged by the fifth weighted Hadamard invocation.
 
@@ -8,7 +9,7 @@ use super::{
 };
 use flock_core::{challenger::Challenger, pcs::functional::TensorClaim};
 use flock_field::{F128, F256Unreduced};
-use mikros::{Kernel, weighted_hadamard as wh};
+use mikros::{Kernel, hadamard::weighted as wh};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 

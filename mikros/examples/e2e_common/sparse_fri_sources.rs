@@ -11,7 +11,7 @@ mod pcs;
 
 use flock_core::{challenger::Challenger, pcs::functional::TensorClaim};
 use flock_field::F128;
-use mikros::{packed_opening, packed_sources};
+use mikros::pcs::pack::{packed_opening, packed_sources};
 use serde::{Deserialize, Serialize};
 
 pub use pcs::{Cache, Commitment};

@@ -1,0 +1,15 @@
+KECCAK end-to-end | 256 instances | 1 thread(s)
+Mikros additive FRI over F2^128 and FLOCK native Ligerito Fast.
+
+System                Prover (ms)   Verifier (ms)   Proof (KiB)     RAM (MiB)   Samples
+--------------------------------------------------------------------------------------
+Mikros                     42.914          10.815       230.086         60.73        10
+FLOCK skip-7              334.833           7.894       289.847         57.50        10
+
+FLOCK/Mikros prover time: 7.802x
+prover. Online conversion, commitment, reductions, grinding and PCS openings. Offline setup and prepared-input clone excluded.
+ram. Maximum GNU time peak of measurement processes, including setup through verification.
+sampling. 10 timed proofs after 1 warmups in each of 1 process(es) per system
+verifier. Complete verification, including matrix, public I/O and PCS checks.
+Rejected mutations: 273
+Worker CPU affinity: 24

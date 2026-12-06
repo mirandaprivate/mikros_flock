@@ -1,4 +1,5 @@
-//! Packed binary R1CS with committed Spartan-style sparse matrix evaluation.
+//! R1CS with packing across instances and committed sparse matrix evaluation
+//! (Algorithm 6, `alg:multiple-instance-packing`). This variant uses additive FRI.
 
 #[path = "column_sparse.rs"]
 mod column_sparse;
@@ -21,7 +22,10 @@ use flock_core::{
 };
 use flock_field::F128;
 use grinding::GrindingChallenger;
-use mikros::{multiple_image::MatrixEvaluation, packed_sources as packed, sparse_lookup as sparse};
+use mikros::{
+    circuit::multiple::matrix::MatrixEvaluation, lookup::sparse_matrix as sparse,
+    pcs::pack::packed_sources as packed,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sparse_fri_sources as transport;
@@ -175,7 +179,7 @@ pub struct Proof {
     matrices: [MatrixProof; 2],
     nonces: Vec<u64>,
     pairing_nonce: u64,
-    opening: mikros::packed_opening::Proof,
+    opening: mikros::pcs::pack::packed_opening::Proof,
     opening_nonces: Vec<u64>,
     witness_pcs: Vec<u8>,
 }
@@ -356,7 +360,7 @@ pub fn prove(
     let t = Instant::now();
     let mut och = GrindingChallenger::prover(ch);
     let (opening, terminal) =
-        mikros::packed_opening::prove_with_direct(&[(&witness.z, &queries)], &mut och)?;
+        mikros::pcs::pack::packed_opening::prove_with_direct(&[(&witness.z, &queries)], &mut och)?;
     let (mut ch, opening_nonces) = och.finish()?;
     let opening_ms = ms(t);
     let [terminal] = terminal.as_slice() else {
@@ -418,7 +422,7 @@ pub fn verify(
     .map_err(|e| format!("sparse FRI public I/O: {e:?}"))?;
     queries.append(&mut claims);
     let mut och = GrindingChallenger::verifier(ch, &proof.opening_nonces);
-    let terminal = mikros::packed_opening::verify(
+    let terminal = mikros::pcs::pack::packed_opening::verify(
         &[vk.witness.words().ilog2() as usize],
         &[queries.as_slice()],
         &proof.opening,

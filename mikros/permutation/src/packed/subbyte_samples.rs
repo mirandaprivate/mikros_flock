@@ -76,7 +76,6 @@ impl<'a> Plan<'a> {
             left: vec![0; coefficients],
             right: vec![0; coefficients],
             convolution: vec![0; 2 * coefficients],
-            output: vec![0; 2 * self.children.degree * (self.kappa - 1)],
             transposed: vec![0; 16 * self.children.degree],
         }
     }
@@ -125,7 +124,6 @@ pub(super) struct Scratch {
     left: Vec<u8>,
     right: Vec<u8>,
     convolution: Vec<u8>,
-    output: Vec<u8>,
     transposed: Vec<u8>,
 }
 
@@ -134,11 +132,6 @@ impl Scratch {
         plan.expand(2 * row, &mut self.left, &mut self.transposed);
         plan.expand(2 * row + 1, &mut self.right, &mut self.transposed);
         (&self.left, &self.right)
-    }
-
-    pub(super) fn fill(&mut self, plan: &Plan<'_>, row: usize) -> &[u8] {
-        self.fill_into(plan, row, None);
-        &self.output
     }
 
     /// Keep the convolution in coefficient order when the consumer is an
@@ -200,7 +193,7 @@ impl Scratch {
         &self.convolution[..plan.kappa]
     }
 
-    fn fill_into(&mut self, plan: &Plan<'_>, row: usize, output: Option<&mut [u8]>) {
+    fn fill_into(&mut self, plan: &Plan<'_>, row: usize, output: &mut [u8]) {
         self.interpolate_pair(plan, row);
         super::subbyte_convolution::products(
             &self.left,
@@ -208,7 +201,7 @@ impl Scratch {
             plan.kappa,
             plan.children.degree,
             plan.tables.products,
-            output.unwrap_or(&mut self.output),
+            output,
             &mut self.convolution,
         );
     }
@@ -228,7 +221,7 @@ pub(super) fn prepare(children: &Polys, domain: &Domain, active: usize) -> Polys
         .with_min_len((8192 / row_bytes).max(1))
         .for_each_init(
             || plan.scratch(),
-            |scratch, (row, output)| scratch.fill_into(&plan, row, Some(output)),
+            |scratch, (row, output)| scratch.fill_into(&plan, row, output),
         );
     Polys {
         count: rows * samples,

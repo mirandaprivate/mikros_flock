@@ -42,20 +42,22 @@ fn accumulate<const HIGH: bool>(sums: &mut [__m512i; 2], values: __m512i, weight
 
 /// Accumulate the two products and the slope product in the K64 tower.
 #[target_feature(enable = "avx512f,vpclmulqdq")]
-pub(super) fn hadamard(
+pub(super) fn hadamard<const OUTPUT: bool>(
     a: &[F128],
     b: &[F128],
+    c: &[F128],
     weights: &[[u64; 2]],
-) -> ([[u128; 2]; 3], [[u128; 2]; 3]) {
+) -> ([[u128; 2]; 5], [[u128; 2]; 3]) {
     let zero = _mm512_setzero_si512();
-    let mut low = [[zero; 2]; 3];
+    let mut low = [[zero; 2]; 5];
     let mut high = [[zero; 2]; 3];
-    for ((a, b), weights) in a
+    for (tile, ((a, b), weights)) in a
         .as_chunks::<4>()
         .0
         .iter()
         .zip(b.as_chunks::<4>().0)
         .zip(weights.as_chunks::<4>().0)
+        .enumerate()
     {
         // SAFETY: Each array holds four complete 128-bit words. F128
         // stores its low and high u64 coordinates contiguously.
@@ -76,6 +78,13 @@ pub(super) fn hadamard(
         for ((low_sum, high_sum), product) in low.iter_mut().zip(&mut high).zip(products) {
             accumulate::<false>(low_sum, product, weights);
             accumulate::<true>(high_sum, product, weights);
+        }
+        if OUTPUT {
+            let c = &c.as_chunks::<4>().0[tile];
+            // SAFETY: Each complete C tile contains four initialized rows.
+            let c = unsafe { _mm512_loadu_si512(c.as_ptr().cast()) };
+            accumulate::<false>(&mut low[3], c, weights);
+            accumulate::<true>(&mut low[4], c, weights);
         }
     }
     (

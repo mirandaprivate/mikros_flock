@@ -1,8 +1,9 @@
-//! Packed polynomial-tree permutation reduction from the revised manuscript.
+//! Packed permutation proof (Algorithm 3, `alg:permutation` in the Mikros
+//! IACR paper).
 //!
 //! The public index convention is A[row, column] = source[kappa * row + column].
-//! We pair adjacent rows, rather than manuscript upper/lower halves. These are
-//! fixed index permutations; source values and their field embedding are intact.
+//! A fixed reindexing places the upper and lower rows of Algorithm 3 next to
+//! each other in memory.
 //! Coefficient construction is challenge-independent, but depends on source
 //! values and is charged online by copy-proof callers. CopyPreparationPlan
 //! moves only fixed public label geometry and linear tables to setup. Every
@@ -53,10 +54,10 @@ mod subbyte_weights;
 pub use copy_preparation::{CopyPreparationPlan, CopyPreparationTimings};
 use domain::Domain;
 pub use hadamard_aggregation::{
-    hadamard_small_evaluations, hadamard_wide_certificate, warmup_hadamard_small,
-    warmup_hadamard_wide,
+    hadamard_k64_certificate_with_output, hadamard_small_evaluations, hadamard_wide_certificate,
+    warmup_hadamard_small, warmup_hadamard_wide,
 };
-pub use projection_kernel::project_bit_linear_pair;
+pub use projection_kernel::{project_bit_linear_dense, project_bit_linear_pair};
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
@@ -189,12 +190,37 @@ pub fn prepare(source: &PreparedPermutation) -> Result<Prepared, Error> {
 /// Witness-dependent preparation for a one-shot proof with bounded storage.
 /// This and the deferred sample construction both belong in online time.
 pub fn prepare_bounded(source: &PreparedPermutation) -> Result<BoundedPrepared, Error> {
-    let (kappa, _) = shape(source.statement())?;
+    let (kappa, log_len) = shape(source.statement())?;
     let domain = domain(source.statement().width)?;
-    let trees = [
-        prepare_tree_impl(source.left(), kappa, &domain, false, false),
-        prepare_tree_impl(source.right(), kappa, &domain, false, false),
-    ];
+    let len = 1usize << log_len;
+    let defer_k64 = kappa == 2
+        && len >= 1 << 15
+        && cfg!(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ))
+        && projection_kernel::available();
+    let trees = [source.left(), source.right()].map(|bits| {
+        if !defer_k64 {
+            return prepare_tree_impl(bits, kappa, &domain, false, false);
+        }
+        // Keep the shape of the deferred level. Compact GKR generates its
+        // coefficients inside the projection; ordinary GKR materializes them.
+        PreparedTree {
+            layers: vec![
+                Polys::leaves(bits, len, 64, false),
+                Polys {
+                    count: len / 2,
+                    degree: 2,
+                    bits: 64,
+                    stride: 16,
+                    bytes: Vec::new(),
+                },
+            ],
+            samples: Vec::new(),
+        }
+    });
     Ok(BoundedPrepared(Prepared {
         statement: *source.statement(),
         kappa,
@@ -546,6 +572,25 @@ fn prepare_tree_impl(
     cache_samples: bool,
 ) -> PreparedTree {
     let len = crate::padded_len(bits.rows()).unwrap();
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "gfni",
+        target_feature = "vpclmulqdq"
+    ))]
+    if !reference
+        && !cache_samples
+        && domain.base.base.bits == 16
+        && bits.rows() == len
+        && len >= 1024
+    {
+        return PreparedTree {
+            layers: Vec::from(small_samples::parents16::prepare_aligned(bits, domain.base)),
+            samples: Vec::new(),
+        };
+    }
     let mut layers = vec![Polys::leaves(bits, len, domain.base.base.bits, reference)];
     let mut samples = Vec::with_capacity(kappa.ilog2() as usize);
     if !reference && !cache_samples && append_fused_parent_layers(&mut layers, domain) {
@@ -822,7 +867,7 @@ pub(crate) struct DenseTree {
     layers: Vec<Vec<F128>>,
     log_len: usize,
     recycle: bool,
-    keep_bottom: bool,
+    retain_leaves: bool,
 }
 const POOL_SLOT: usize = 2;
 
@@ -846,13 +891,13 @@ impl Tree for DenseTree {
         Cow::Borrowed(&self.layers[level])
     }
     fn take_dense_layer(&mut self, level: usize) -> Option<Vec<F128>> {
-        if self.recycle || (level == 0 && self.keep_bottom) {
+        if self.recycle || (level == 0 && self.retain_leaves) {
             return None;
         }
         Some(std::mem::take(&mut self.layers[level]))
     }
     fn release_layer(&mut self, level: usize) {
-        if level == 0 && self.keep_bottom {
+        if level == 0 && self.retain_leaves {
             return;
         }
         let values = std::mem::take(&mut self.layers[level]);
@@ -1114,7 +1159,7 @@ fn build_extension_tree<const REGISTER_PAIRS: bool>(
         layers,
         log_len,
         recycle,
-        keep_bottom: false,
+        retain_leaves: false,
     }
 }
 
@@ -1412,38 +1457,100 @@ fn packed_children_batch<const N: usize>(
         let scales: Vec<_> = scales.collect();
         return polys.map(|side| project_small_children(side, domain, &scales, constant));
     }
+    let rows = left.count / domain.kappa / 2;
+    let mut output: [[Vec<_>; 2]; N] = std::array::from_fn(|_| {
+        std::array::from_fn(|_| crate::tree_pool::take_f128(POOL_SLOT, rows))
+    });
+    project_byte_children(
+        polys,
+        domain,
+        scales,
+        constant,
+        output
+            .each_mut()
+            .map(|side| side.each_mut().map(Vec::as_mut_slice)),
+    );
+    // SAFETY: project_byte_children initialized every output slot.
+    output.map(|side| side.map(|values| unsafe { crate::kernels::initialized_f128(values) }))
+}
+
+fn project_byte_children<const N: usize>(
+    polys: [&Polys; N],
+    domain: &Domain,
+    scales: impl Iterator<Item = F128>,
+    constant: F128,
+    output: [[&mut [std::mem::MaybeUninit<F128>]; 2]; N],
+) {
     let subfield_basis = domain.base.base.basis();
     let basis: Vec<_> = scales
         .flat_map(|scale| subfield_basis.iter().map(move |&bit| bit * scale))
         .collect();
-    let row_bytes = domain.kappa * left.stride;
-    let rows = left.count / domain.kappa / 2;
+    let row_bytes = domain.kappa * polys[0].stride;
     let tables = OnceLock::new();
-    polys.map(|side| {
-        let mut a = crate::tree_pool::take_f128(POOL_SLOT, rows);
-        let mut b = crate::tree_pool::take_f128(POOL_SLOT, rows);
+    for (side, [a, b]) in polys.into_iter().zip(output) {
         let bytes = &side.bytes;
-        if rows < 64
-            || !projection_kernel::project(bytes, row_bytes, &basis, constant, &mut a, &mut b)
-        {
+        if a.len() < 64 || !projection_kernel::project(bytes, row_bytes, &basis, constant, a, b) {
             let tables = tables.get_or_init(|| linear_tables(&basis));
             use projection_kernel::project_portable_with_tables as project;
             match row_bytes {
-                16 => project::<16>(bytes, tables, constant, &mut a, &mut b),
-                32 => project::<32>(bytes, tables, constant, &mut a, &mut b),
-                64 => project::<64>(bytes, tables, constant, &mut a, &mut b),
-                128 => project::<128>(bytes, tables, constant, &mut a, &mut b),
+                16 => project::<16>(bytes, tables, constant, a, b),
+                32 => project::<32>(bytes, tables, constant, a, b),
+                64 => project::<64>(bytes, tables, constant, a, b),
+                128 => project::<128>(bytes, tables, constant, a, b),
                 _ => unreachable!("unexpected byte width for a K8 or K16 packed row"),
             }
         }
-        // SAFETY: project initializes all even and odd output slots.
-        unsafe {
-            [
-                crate::kernels::initialized_f128(a),
-                crate::kernels::initialized_f128(b),
-            ]
+    }
+}
+
+fn child_output_slots(out: &mut [F128]) -> [&mut [std::mem::MaybeUninit<F128>]; 2] {
+    let rows = out.len() / 2;
+    // SAFETY: the types have identical layout. Projection only writes
+    // initialized values, so the F128 buffer stays valid on unwind.
+    let slots = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len()) };
+    let (a, b) = slots.split_at_mut(rows);
+    [a, b]
+}
+
+fn project_k16_children(
+    polys: [&Polys; 2],
+    domain: &Domain,
+    rho: &[F128],
+    powers: &[F128],
+    output: [&mut [F128]; 2],
+) {
+    let degree = polys[0].degree;
+    let scales = rho
+        .iter()
+        .flat_map(|&column| powers[..degree].iter().map(move |&power| column * power));
+    project_byte_children(
+        polys,
+        domain,
+        scales,
+        powers[degree],
+        output.map(child_output_slots),
+    );
+}
+
+fn project_k64_children(
+    polys: [&Polys; 2],
+    domain: &Domain,
+    rho: &[F128],
+    z: F128,
+    output: [&mut [F128]; 2],
+) {
+    let subfield_basis = domain.base.base.basis();
+    let basis: [F128; 128] = std::array::from_fn(|i| subfield_basis[i % 64] * rho[i / 64]);
+    for (polys, out) in polys.into_iter().zip(output) {
+        debug_assert_eq!((polys.bits, polys.degree, polys.stride), (64, 1, 8));
+        debug_assert_eq!(out.len() * 2, polys.count);
+        let [a, b] = child_output_slots(out);
+        if !gfni_k64_projection(polys.bytes.len())
+            || !projection_kernel::project(&polys.bytes, 16, &basis, z, a, b)
+        {
+            projection_kernel::project_portable::<16>(&polys.bytes, &basis, z, a, b);
         }
-    })
+    }
 }
 
 fn bind<C: Challenger>(statement: &CommittedStatement, c: &mut C) -> Result<(usize, usize), Error> {
@@ -1484,11 +1591,10 @@ pub fn prove_bounded<C: Challenger>(
 }
 
 /// Identical proof bytes and challenges, with compact storage and aggregation
-/// for selected fields. K64 releases the top coefficients after extension
-/// evaluation if they were materialized, and aggregates the packed round from
-/// tiles of leaves. K32 uses tiled coefficient and sample aggregation. Large
-/// ARM K16 proofs use the extension evaluations for the top column messages.
-/// This arithmetic is online and included in `packed_aggregate_ms`.
+/// for selected fields. K64 projects from deferred or materialized coefficients
+/// and aggregates the packed round from leaf tiles. K32 uses tiled coefficient
+/// and sample aggregation. Large ARM K16 proofs use the extension evaluations
+/// for the top column messages. The arithmetic is included in `packed_aggregate_ms`.
 pub fn prove_bounded_compact<C: Challenger>(
     prepared: BoundedPrepared,
     c: &mut C,
@@ -1539,9 +1645,8 @@ impl PreparedStorage<'_> {
     }
 }
 
-/// K64's degree-two coefficient word and its extension evaluation both occupy
-/// sixteen bytes. Release the coefficients after projection and any fused
-/// first parents, before building the remaining levels or the other tree.
+/// Construct the K64 extension tree, dropping any materialized coefficients
+/// before building the remaining levels or the other tree.
 fn extension_tree_compact(
     storage: &mut PreparedStorage<'_>,
     side: usize,
@@ -1552,7 +1657,9 @@ fn extension_tree_compact(
     let start = Instant::now();
     let prepared = storage.get();
     debug_assert_eq!(prepared.kappa, 2);
-    let highest = &prepared.trees[side].layers[1];
+    let [leaves, highest] = prepared.trees[side].layers.as_slice() else {
+        unreachable!("K64 preparation always has two layers");
+    };
     debug_assert_eq!((highest.bits, highest.degree, highest.stride), (64, 2, 16));
     let mut first = crate::tree_pool::take_f128(POOL_SLOT, highest.count);
     #[cfg(all(
@@ -1599,7 +1706,7 @@ fn extension_tree_compact(
         .chain(base.iter().map(|&b| b * z))
         .collect();
     let constant = z.square();
-    let native = gfni_k64_projection(highest.bytes.len()) && projection_kernel::available();
+    let native = gfni_k64_projection(leaves.bytes.len()) && projection_kernel::available();
     // Fusing parents extends the lifetime of the coefficient buffer.
     // Limit this overlap to 4 MiB in the compact mode.
     let mut parent_buffer = (native
@@ -1609,16 +1716,47 @@ fn extension_tree_compact(
             target_feature = "vpclmulqdq"
         )))
     .then(|| crate::tree_pool::take_f128(POOL_SLOT, highest.count / 2));
-    if native
-        && projection_kernel::project_dense(
-            &highest.bytes,
-            16,
-            &basis,
-            constant,
-            &mut first,
-            parent_buffer.as_deref_mut(),
-        )
-    {
+    let projected = if highest.bytes.is_empty() {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ))]
+        {
+            let projected = projection_kernel::project_k64_parents(
+                &leaves.bytes,
+                &basis,
+                constant,
+                &mut first,
+                parent_buffer.as_deref_mut(),
+                prepared.domain.base.reduction_constants64(),
+            );
+            assert!(
+                projected,
+                "bounded K64 preparation selected native projection"
+            );
+            true
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        )))]
+        {
+            unreachable!("K64 coefficient deferral requires the native projection kernel")
+        }
+    } else {
+        native
+            && projection_kernel::project_dense(
+                &highest.bytes,
+                16,
+                &basis,
+                constant,
+                &mut first,
+                parent_buffer.as_deref_mut(),
+            )
+    };
+    if projected {
         // SAFETY: the successful projection initialized all fused parents.
         parents = parent_buffer.map(|values| unsafe { crate::kernels::initialized_f128(values) });
     } else {
@@ -1763,29 +1901,33 @@ fn prove_impl<C: Challenger>(
         #[cfg(not(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")))]
         complete(&mut timings)
     };
-    #[cfg(all(
+    let reuse_evaluations = cfg!(all(
         target_arch = "aarch64",
         target_feature = "aes",
         target_endian = "little"
-    ))]
-    let reuse_evaluations = (stream32 && log_len >= 10)
+    )) && ((stream32 && log_len >= 10)
         || (bounded && matches!(kappa, 32 | 64 | 128) && log_len >= s + 11)
         || (bounded && domain.base.base.bits == 16 && kappa == 8 && log_len >= 15)
-        || (bounded && kappa == 16 && log_len >= 17);
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_feature = "aes",
-        target_endian = "little"
-    ))]
+        || (bounded && kappa == 16 && log_len >= 17));
     if reuse_evaluations {
-        a.keep_bottom = true;
-        b.keep_bottom = true;
         // The evaluated vectors replace the packed coefficient parents.
         // They occupy the same number of bytes and satisfy the same dot.
         let start = Instant::now();
         storage.release_layer(s);
         timings.layer_release_ms += elapsed(start);
     }
+    // Once GKR has consumed these leaves, each allocation can hold both
+    // projected children of the largest packed layer.
+    let arm_k16_projection = cfg!(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    )) && rayon::current_num_threads() == 1;
+    let retain_for_projection = !reuse_evaluations
+        && !cache_shifted_leaves
+        && (compact || (bounded && kappa == 8 && log_len >= 12 && !arm_k16_projection));
+    a.retain_leaves = reuse_evaluations || retain_for_projection;
+    b.retain_leaves = a.retain_leaves;
     let roots = [a.root(), b.root()];
     if roots[0] != roots[1] {
         return Err(Error::ProductMismatch);
@@ -1793,7 +1935,7 @@ fn prove_impl<C: Challenger>(
     c.observe_f128_slice(&roots);
     c.observe_label(b"packed-permutation-extension-tree-v1");
     let extension_gkr_start = Instant::now();
-    let share_scratch = kappa == 8
+    let share_scratch = kappa == 8 || compact
         || (kappa <= 4
             && cfg!(all(target_arch = "aarch64", target_feature = "aes"))
             && rayon::current_num_threads() == 1);
@@ -1834,6 +1976,12 @@ fn prove_impl<C: Challenger>(
         target_endian = "little"
     ))]
     let mut evaluated = reuse_evaluations.then(|| {
+        [
+            std::mem::take(&mut a.layers[0]),
+            std::mem::take(&mut b.layers[0]),
+        ]
+    });
+    let mut recycled_leaves = retain_for_projection.then(|| {
         [
             std::mem::take(&mut a.layers[0]),
             std::mem::take(&mut b.layers[0]),
@@ -2210,7 +2358,6 @@ fn prove_impl<C: Challenger>(
             .trees
             .each_ref()
             .map(|tree| &tree.layers[level]);
-        let project = || packed_children_batch(child_layers, &domain, &rho, &powers);
         #[cfg(all(
             target_arch = "aarch64",
             target_feature = "aes",
@@ -2230,24 +2377,24 @@ fn prove_impl<C: Challenger>(
             target_feature = "aes",
             target_endian = "little"
         ))]
-        let children = if let Some(parents) = &evaluated_k32_parents {
-            parents.each_ref().map(|p| contract_evaluated_k32_parents(p, &rho))
+        let specialized_children = if let Some(parents) = &evaluated_k32_parents {
+            Some(parents.each_ref().map(|p| contract_evaluated_k32_parents(p, &rho)))
         } else if level == 2 && let Some((parents, _)) = &evaluated_k16_parents {
-            parents.each_ref().map(|p| {
+            Some(parents.each_ref().map(|p| {
                 let mut even = crate::tree_pool::take_f128(POOL_SLOT, p.len() / 16);
                 let mut odd = crate::tree_pool::take_f128(POOL_SLOT, p.len() / 16);
                 projection_kernel::contract_evaluated_k16_children(p, &rho, &mut even, &mut odd);
                 // SAFETY: the contraction initializes both parity slices.
                 unsafe { [even, odd].map(|v| crate::kernels::initialized_f128(v)) }
-            })
+            }))
         } else if cached[0].is_some() {
             debug_assert_eq!(rho[0] + rho[1], F128::ONE);
-            cached.each_mut().map(|side| {
+            Some(cached.each_mut().map(|side| {
                 projection_kernel::project_cached_k64_children(
                     side.take().expect("paired K64 caches"),
                     rho[1],
                 )
-            })
+            }))
         } else {
             #[cfg(target_feature = "sha3")]
             if bounded
@@ -2264,29 +2411,52 @@ fn prove_impl<C: Challenger>(
                     &point,
                 );
                 initial_messages = Some([ma, mb]);
-                [a, b]
+                Some([a, b])
             } else {
-                project()
+                None
             }
             #[cfg(not(target_feature = "sha3"))]
-            project()
+            None
         };
         #[cfg(not(all(
             target_arch = "aarch64",
             target_feature = "aes",
             target_endian = "little"
         )))]
-        let children = project();
+        let specialized_children = None;
+        let rows = child_layers[0].count / kappa / 2;
+        let children = specialized_children.or_else(|| {
+            if let Some(leaves) = recycled_leaves.as_mut() {
+                let output = leaves.each_mut().map(|out| &mut out[..2 * rows]);
+                if compact {
+                    project_k64_children(child_layers, &domain, &rho, powers[1], output);
+                } else {
+                    project_k16_children(child_layers, &domain, &rho, &powers, output);
+                }
+                None
+            } else {
+                Some(packed_children_batch(child_layers, &domain, &rho, &powers))
+            }
+        });
         if level == 0 {
             storage.release_layer(0);
         }
         let projection_ms = elapsed(start);
         timings.layer_materialize_ms += projection_ms;
         timings.packed_projection_ms += projection_ms;
+        let [[a0, b0], [a1, b1]] = if let Some(children) = children.as_ref() {
+            children.each_ref().map(|side| [side[0].as_slice(), side[1].as_slice()])
+        } else {
+            let children = recycled_leaves.as_ref().unwrap();
+            children.each_ref().map(|out| {
+                let (a, b) = out[..2 * rows].split_at(rows);
+                [a, b]
+            })
+        };
         let (layers, next_point, next_values) = if bounded {
             crate::fast_sumcheck::prove_weighted_pair_bounded(
-                [&children[0][0], &children[1][0]],
-                [&children[0][1], &children[1][1]],
+                [a0, a1],
+                [b0, b1],
                 &point,
                 values,
                 c,
@@ -2297,8 +2467,8 @@ fn prove_impl<C: Challenger>(
             )
         } else {
             crate::fast_sumcheck::prove_weighted_pair(
-                [&children[0][0], &children[1][0]],
-                [&children[0][1], &children[1][1]],
+                [a0, a1],
+                [b0, b1],
                 &point,
                 values,
                 c,
@@ -2306,7 +2476,7 @@ fn prove_impl<C: Challenger>(
             )
         };
         let release_start = Instant::now();
-        for values in children.into_iter().flatten() {
+        for values in children.into_iter().flatten().flatten() {
             if !bounded {
                 crate::tree_pool::give_f128(POOL_SLOT, values);
             }
@@ -3095,6 +3265,51 @@ mod preparation_tests {
         assert_eq!(compact_ch.sample_f128(), next);
         assert_eq!(fallback_ch.sample_f128(), next);
         assert_eq!(verifier.sample_f128(), next);
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[test]
+    fn streamed_k64_top_matches_materialization_with_padding() {
+        if !projection_kernel::available() {
+            return;
+        }
+        let mut rng = Rng::new(0xB0_64_71_1E);
+        let raw = values((1 << 14) + 7, 64, &mut rng);
+        let source = permutation::prepare(
+            PackedBits::from_rows(&raw, 64).unwrap(),
+            PackedBits::from_rows(&raw.iter().copied().rev().collect::<Vec<_>>(), 64).unwrap(),
+        )
+        .unwrap();
+        let deferred = prepare_bounded(&source).unwrap();
+        assert!(
+            deferred
+                .0
+                .trees
+                .iter()
+                .all(|tree| tree.layers[1].bytes.is_empty())
+        );
+        let mut prove = FsChallenger::new(b"packed-k64-streamed-top");
+        let mut ordinary = prove.clone();
+        let mut verifier = prove.clone();
+        let (proof, claims, _) = prove_bounded_compact(deferred, &mut prove).unwrap();
+        let (expected, expected_claims, _) =
+            prove_bounded(prepare_bounded(&source).unwrap(), &mut ordinary).unwrap();
+        assert_eq!(
+            bincode::serialize(&proof).unwrap(),
+            bincode::serialize(&expected).unwrap()
+        );
+        assert_eq!(claims, expected_claims);
+        assert_eq!(
+            claims,
+            verify(source.statement(), &proof, &mut verifier).unwrap()
+        );
+        let next = prove.sample_f128();
+        assert_eq!(next, ordinary.sample_f128());
+        assert_eq!(next, verifier.sample_f128());
     }
 
     #[test]

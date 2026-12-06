@@ -9,21 +9,37 @@ use std::arch::x86_64::*;
 const GROUPS: usize = 64;
 
 pub(super) fn decode<const STRIDE: usize>(bits: &PackedBits, dest: &mut [u8]) {
-    let column_bytes = bits.rows() / 8;
     dest.par_chunks_mut(8 * GROUPS * STRIDE)
         .enumerate()
         .with_min_len(4)
-        .for_each(|(tile, dest)| {
-            let groups = dest.len() / (8 * STRIDE);
-            let mut planes = [[[0u8; GROUPS]; 8]; STRIDE];
-            for (column, plane) in planes.iter_mut().flatten().take(bits.width()).enumerate() {
-                let offset = column * column_bytes + tile * GROUPS;
-                plane[..groups].copy_from_slice(&bits.bytes()[offset..offset + groups]);
-            }
-            // SAFETY: The module requires AVX-512F/BW/VBMI, and the slice
-            // contains only complete 64-row blocks.
-            unsafe { decode_tile(&planes, dest) }
-        });
+        .for_each(|(tile, dest)| decode_aligned_tile::<STRIDE>(bits, tile * GROUPS, dest));
+}
+
+#[cfg(all(target_feature = "gfni", target_feature = "vpclmulqdq"))]
+pub(crate) fn decode_k16_tile(bits: &PackedBits, first_row: usize, dest: &mut [u8]) {
+    debug_assert!(bits.width() <= 16 && bits.rows().is_multiple_of(64));
+    debug_assert!(first_row.is_multiple_of(64) && dest.len().is_multiple_of(128));
+    debug_assert!(first_row + dest.len() / 2 <= bits.rows());
+    for (tile, dest) in dest.chunks_mut(16 * GROUPS).enumerate() {
+        decode_aligned_tile::<2>(bits, first_row / 8 + tile * GROUPS, dest);
+    }
+}
+
+fn decode_aligned_tile<const STRIDE: usize>(
+    bits: &PackedBits,
+    first_group: usize,
+    dest: &mut [u8],
+) {
+    let column_bytes = bits.rows() / 8;
+    let groups = dest.len() / (8 * STRIDE);
+    let mut planes = [[[0u8; GROUPS]; 8]; STRIDE];
+    for (column, plane) in planes.iter_mut().flatten().take(bits.width()).enumerate() {
+        let offset = column * column_bytes + first_group;
+        plane[..groups].copy_from_slice(&bits.bytes()[offset..offset + groups]);
+    }
+    // SAFETY: The module requires AVX-512F/BW/VBMI, and the slice
+    // contains only complete 64-row blocks.
+    unsafe { decode_tile(&planes, dest) }
 }
 
 const fn interleave_indices(bytes_per_lane: usize, upper: bool) -> [u8; 64] {

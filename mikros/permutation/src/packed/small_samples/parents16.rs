@@ -1,6 +1,7 @@
 //! Cache-sized batches of monic products in the existing K16 basis.
 
 use super::{FastField, Polys, convolve_bytes};
+use crate::bits::{PackedBits, decode_k16_tile};
 use rayon::prelude::*;
 use std::{arch::x86_64::*, sync::OnceLock};
 
@@ -80,15 +81,52 @@ pub(in crate::packed) fn prepare_layers(leaves: &Polys, field: &FastField) -> [P
         .zip(second.bytes.par_chunks_mut(TILE_BYTES))
         .zip(third.bytes.par_chunks_mut(TILE_BYTES))
         .for_each(|(((input, first), second), third)| {
-            // SAFETY: the module is guarded by the full SIMD feature set.
-            // Each tile covers whole row pairs at all three levels.
-            unsafe {
-                fill::<1>(input, first, matrix);
-                fill::<2>(first, second, matrix);
-                fill::<4>(second, third, matrix);
-            }
+            fill_layers(input, first, second, third, matrix)
         });
     layers
+}
+
+/// Keep the just-decoded source coefficients in cache for the first product.
+pub(in crate::packed) fn prepare_aligned(source: &PackedBits, field: &FastField) -> [Polys; 4] {
+    let rows = source.rows();
+    debug_assert!(rows.is_power_of_two() && rows >= 1024);
+    let mut layers = std::array::from_fn(|level| Polys {
+        count: rows >> level,
+        degree: 1 << level,
+        bits: 16,
+        stride: 2 << level,
+        bytes: vec![0; 2 * rows],
+    });
+    let [leaves, first, second, third] = &mut layers;
+    let matrix = reduction_matrix(field);
+    leaves
+        .bytes
+        .par_chunks_mut(TILE_BYTES)
+        .zip(first.bytes.par_chunks_mut(TILE_BYTES))
+        .zip(second.bytes.par_chunks_mut(TILE_BYTES))
+        .zip(third.bytes.par_chunks_mut(TILE_BYTES))
+        .enumerate()
+        .for_each(|(tile, (((leaves, first), second), third))| {
+            decode_k16_tile(source, tile * (TILE_BYTES / 2), leaves);
+            fill_layers(leaves, first, second, third, matrix);
+        });
+    layers
+}
+
+fn fill_layers(
+    input: &[u8],
+    first: &mut [u8],
+    second: &mut [u8],
+    third: &mut [u8],
+    matrix: &[[u64; 2]; 2],
+) {
+    // SAFETY: the module requires all these SIMD features, and each tile
+    // covers whole row pairs at all three levels.
+    unsafe {
+        fill::<1>(input, first, matrix);
+        fill::<2>(first, second, matrix);
+        fill::<4>(second, third, matrix);
+    }
 }
 
 fn reduction_matrix(field: &FastField) -> &'static [[u64; 2]; 2] {

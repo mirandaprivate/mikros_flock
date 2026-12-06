@@ -6,7 +6,7 @@
 #
 # - flock:     `cargo bench --bench blake3_proof` (N independent BLAKE3
 #              compressions; prove_fast, incl. witness gen). Honors BLAKE3_LOG2S.
-# - binius64:  `HASH=blake3 binius64/setup.sh` — N independent BLAKE3 compressions
+# - binius64:  `HASH=blake3 baseline/binius/binius64/setup.sh` — N independent BLAKE3 compressions
 #              via the tracked blake3_compressions.rs example (blake3_compress gadget).
 # - plonky3:   `HASH=blake3 plonky3/setup.sh` — Plonky3 Blake3Air (1 row/compression),
 #              ~100-bit-provable FRI params. Proof is large (very wide trace).
@@ -276,7 +276,7 @@ run_b64_size() {
 	if (( h > B64_MAX_LOG2 )); then
 		echo "skipping binius64 2^$h: above B64_MAX_LOG2=$B64_MAX_LOG2 budget." >&2
 	elif cache_lookup binius64 "$h"; then :
-	else run_setup "$(printf '%03d%d' "$h" 1)" binius64 "$h" "$n" "$BASE/binius64/setup.sh" "N_COMPRESSIONS=$n"; fi
+	else run_setup "$(printf '%03d%d' "$h" 1)" binius64 "$h" "$n" "$FLOCK_ROOT/baseline/binius/binius64/setup.sh" "N_COMPRESSIONS=$n"; fi
 }
 
 # run_p3_size H — plonky3 (Blake3Air; 1 row/compression, so LOG_TRACE_LENGTH=h).

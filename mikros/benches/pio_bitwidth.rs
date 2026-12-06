@@ -1,9 +1,10 @@
 //! Reproduce the single-thread bitwidth sweep for the three standalone PIOPs.
 
-#[allow(dead_code)]
-#[path = "support/paper_entry.rs"]
-mod paper_entry;
+#[path = "support/bench.rs"]
+mod bench;
+#[path = "support/pio_bitwidth.rs"]
+mod pio_bitwidth;
 
-fn main() {
-    paper_entry::run_driver_only("pio_bitwidth_bench.py", "pio-bitwidth");
+fn main() -> bench::Result<()> {
+    pio_bitwidth::run(pio_bitwidth::Mode::Frozen)
 }

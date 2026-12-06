@@ -1,4 +1,6 @@
-//! Shared single-circuit driver with a backend-specific packed MLE PCS adapter.
+//! Shared single-circuit driver. The PLONK path follows Algorithm 5
+//! (`alg:single-instance-packing`) of the Mikros IACR paper. The driver uses
+//! Algorithm 4 (`alg:packed-pcs`) before calling the selected PCS backend.
 #![allow(dead_code)]
 #[path = "../e2e_plonk_bitwidth/copy.rs"]
 mod copy;
@@ -8,8 +10,6 @@ mod fixture;
 mod gates;
 #[path = "grinding.rs"]
 mod grinding;
-#[path = "../e2e_plonk_bitwidth/hadamard.rs"]
-mod hadamard;
 #[path = "../e2e_plonk_bitwidth/normalized_gates.rs"]
 mod normalized_gates;
 #[path = "../e2e_plonk/fixture.rs"]
@@ -25,6 +25,7 @@ use fixture::{Circuit, Claims};
 use flock_core::challenger::{Challenger, FsChallenger};
 use flock_field::F128;
 use grinding::GrindingChallenger;
+use mikros::hadamard::bitwidth as hadamard;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -56,7 +57,7 @@ struct Proof<G = gates::Proof> {
     copy: copy::Proof,
     gate_nonces: Vec<u64>,
     copy_nonces: Vec<u64>,
-    opening: mikros::packed_opening::Proof,
+    opening: mikros::pcs::pack::packed_opening::Proof,
     opening_nonces: Vec<u64>,
     witness_pcs: Vec<u8>,
     public_pcs: Vec<u8>,
@@ -313,7 +314,7 @@ fn prove_with_gate<G>(
     event("online_opening_reduction");
     let t = Instant::now();
     let mut och = GrindingChallenger::prover(parent);
-    let (opening, terminals) = mikros::packed_opening::prove(
+    let (opening, terminals) = mikros::pcs::pack::packed_opening::prove(
         &[(&z, &claims.witness), (&s.public, &claims.public)],
         &mut och,
     )?;
@@ -405,7 +406,7 @@ fn verify_with_gate<G>(
     parent.merge_child(cc);
     let t = Instant::now();
     let mut och = GrindingChallenger::verifier(parent, &p.opening_nonces);
-    let terminals = mikros::packed_opening::verify(
+    let terminals = mikros::pcs::pack::packed_opening::verify(
         &[log_z, log_public],
         &[&claims.witness, &claims.public],
         &p.opening,
@@ -690,7 +691,7 @@ fn run_samples<G: Serialize + DeserializeOwned>(
             times.prover_ms,
             encoded.len()
         );
-        let mut sample = json!({"type":"sample","value_bits":bits,"repetition":repetition,"warmup":warmup,
+        let sample = json!({"type":"sample","value_bits":bits,"repetition":repetition,"warmup":warmup,
             "circuit_layout":if c.normalized { "near-full" } else { c.circuit_name() },
             "genuine_gate_count":c.genuine_gate_count(),
             "gates_per_instance":c.genuine_gate_count(),"total_gates":c.genuine_gate_count(),
@@ -702,9 +703,6 @@ fn run_samples<G: Serialize + DeserializeOwned>(
             "proof_blake3":blake3::hash(&encoded).to_hex().to_string(),
             "pcs_complete":true,"constraint_breakdown":breakdown,
             "witness_pcs_proof_bytes":proof.witness_pcs.len(),"public_pcs_proof_bytes":proof.public_pcs.len()});
-        if let Some(certified) = backend::DISTANCE_CERTIFIED {
-            sample["distance_certified"] = json!(certified);
-        }
         emit(sample)?;
     }
     Ok(())

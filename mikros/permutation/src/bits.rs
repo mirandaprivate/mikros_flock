@@ -16,6 +16,16 @@ mod decode_aarch64;
 #[path = "bits/decode_x86.rs"]
 mod decode_x86;
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+pub(crate) use decode_x86::decode_k16_tile;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackedBits {
     rows: usize,

@@ -1,6 +1,10 @@
 //! Cargo entry point for additive-FRI-backed binary PLONK.
 #![recursion_limit = "256"]
 
+#[path = "support/bench.rs"]
+mod bench;
+#[path = "support/circuit_driver.rs"]
+mod circuit_driver;
 #[allow(dead_code)]
 #[path = "support/paper_entry.rs"]
 mod paper_entry;
@@ -9,5 +13,8 @@ mod paper_entry;
 mod worker;
 
 fn main() {
-    paper_entry::run_driver("plonk_fri_bench.py", "plonk-fri", worker::run_with_args);
+    paper_entry::run_native(
+        |args, worker| circuit_driver::run(args, worker, circuit_driver::Experiment::Fri),
+        worker::run_with_args,
+    );
 }

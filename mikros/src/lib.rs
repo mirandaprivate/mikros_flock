@@ -1,44 +1,46 @@
-//! Binary univariate Hadamard reduction over GF(256).
+//! Packed proof building blocks and circuit reductions from Mikros.
 //!
-//! Bind the public statement and input commitments to the challenger before
-//! [`prove`] or [`verify`]. Verification returns three matrix evaluations for
-//! PCS authentication. [`check_claims`] evaluates them directly on the inputs
-//! in linear time for tests and benchmarks.
+//! Bind each public statement and its commitments before running a reduction.
+//! The verifier's terminal claims are authenticated by the caller using the
+//! packed PCS or evaluated directly in reference tests.
 
-pub mod e2e_lincheck;
-pub mod extension_product;
+pub mod circuit;
 pub mod flock_baseline;
+pub mod grand_product;
 pub mod hadamard;
-/// Degree-two IP reduction; callers authenticate its terminal evaluations.
 pub mod inner_product;
-pub mod layout;
+pub mod legacy;
 pub mod lookup;
-pub mod mixed_tensor;
-pub mod multiple_gate;
-pub mod multiple_image;
-pub mod multiple_field_image;
-pub mod packed_sources;
-pub mod packed_opening;
-pub mod sparse_lookup;
-pub mod packed_ip;
-pub mod tensor;
-pub mod univariate;
-pub mod weighted_hadamard;
-mod weights;
+pub mod packing;
+#[path = "../pcs/mod.rs"]
+pub mod pcs;
 
+pub use hadamard::univariate::Kernel;
 pub use hadamard::{
     Claims, Error, MatrixClaim, Proof, ProverScratch, check_claims, prove, prove_with_scratch,
     verify,
 };
 pub use inner_product::InnerProductProof;
-pub use univariate::Kernel;
 
-/// Historical mixed-tensor protocol and benchmark API. Its transcript and
-/// certificate are intentionally distinct from the default univariate proof.
-pub mod legacy {
-    pub use crate::flock_baseline;
-    pub use crate::mixed_tensor as hadamard;
-    pub use crate::mixed_tensor::*;
-    pub use crate::tensor;
-    pub use crate::tensor::Kernel;
-}
+// Existing library paths remain available for callers.
+#[doc(hidden)]
+pub use circuit::{
+    lincheck as e2e_lincheck,
+    multiple::{
+        field_matrix as multiple_field_image, gates as multiple_gate, matrix as multiple_image,
+    },
+};
+#[doc(hidden)]
+pub use grand_product as extension_product;
+#[doc(hidden)]
+pub use hadamard::{univariate, weighted as weighted_hadamard};
+#[doc(hidden)]
+pub use inner_product::packed as packed_ip;
+#[doc(hidden)]
+pub use legacy::{mixed_tensor, tensor};
+#[doc(hidden)]
+pub use lookup::sparse_matrix as sparse_lookup;
+#[doc(hidden)]
+pub use packing::layout;
+#[doc(hidden)]
+pub use pcs::pack::{packed_opening, packed_sources};

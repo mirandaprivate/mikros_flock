@@ -11,7 +11,6 @@ pub const WITNESS_PROOF_LABEL: &[u8] = b"additive-fri-witness-opening";
 pub const PUBLIC_PROOF_LABEL: &[u8] = b"additive-fri-public-opening";
 pub const OFFLINE_SETUP_STAGE: &str = "offline_additive_fri_setup";
 pub const DEFAULT_LOG_GATES: usize = 26;
-pub const DISTANCE_CERTIFIED: Option<bool> = None;
 
 pub fn profile() -> serde_json::Value {
     mikros_fri::profile()

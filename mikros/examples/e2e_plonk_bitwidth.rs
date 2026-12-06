@@ -9,8 +9,6 @@ mod fixture;
 mod gates;
 #[path = "e2e_common/grinding.rs"]
 mod grinding;
-#[path = "e2e_plonk_bitwidth/hadamard.rs"]
-mod hadamard;
 #[path = "e2e_plonk/fixture.rs"]
 mod old_fixture;
 #[path = "e2e_plonk/queries.rs"]
@@ -24,6 +22,7 @@ use flock_core::{
 };
 use flock_field::F128;
 use grinding::GrindingChallenger;
+use mikros::hadamard::bitwidth as hadamard;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -39,7 +38,7 @@ struct Proof {
     copy: copy::Proof,
     gate_nonces: Vec<u64>,
     copy_nonces: Vec<u64>,
-    opening: mikros::packed_opening::Proof,
+    opening: mikros::pcs::pack::packed_opening::Proof,
     opening_nonces: Vec<u64>,
     witness_pcs: merged_tensor::Proof,
     public_pcs: merged_tensor::Proof,
@@ -220,7 +219,7 @@ fn prove(s: &Setup) -> Result<(Proof, FsChallenger, Times, GrindingTimes)> {
     event("online_opening_reduction");
     let t = Instant::now();
     let mut och = GrindingChallenger::prover(parent);
-    let (opening, terminals) = mikros::packed_opening::prove(
+    let (opening, terminals) = mikros::pcs::pack::packed_opening::prove(
         &[(&z, &claims.witness), (&s.public, &claims.public)],
         &mut och,
     )?;
@@ -306,7 +305,7 @@ fn verify(c: &Circuit, public_cm: &Commitment, p: &Proof) -> Result<(FsChallenge
     parent.merge_child(cc);
     let t = Instant::now();
     let mut och = GrindingChallenger::verifier(parent, &p.opening_nonces);
-    let terminals = mikros::packed_opening::verify(
+    let terminals = mikros::pcs::pack::packed_opening::verify(
         &[log_z, log_public],
         &[&claims.witness, &claims.public],
         &p.opening,

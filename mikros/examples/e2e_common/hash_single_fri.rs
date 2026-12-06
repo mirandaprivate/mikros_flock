@@ -1,8 +1,8 @@
-//! One native hash execution compiled to binary PLONK, with complete additive-FRI
-//! authentication of the packed witness and public tables. Only the fixed public
-//! labels and their commitment are prepared offline; all witness-dependent copy
-//! preparation and both PCS openings are online. The consumed public commitment
-//! cache is replenished offline before each proof and its root checked unchanged.
+//! SNARK protocol for PLONK with a single instance (Algorithm 5,
+//! `alg:single-instance-packing`), applied to a hash circuit with additive FRI.
+//! The fixed public labels and their commitment are prepared offline. All
+//! witness-dependent copy preparation and both PCS openings are online. Before
+//! each proof, setup replenishes the public commitment cache and checks its root.
 
 #[path = "grinding.rs"]
 mod grinding;
@@ -151,7 +151,7 @@ pub struct Proof<W = copy::SingleProof> {
     pub copy: W,
     pub gate_nonces: Vec<u64>,
     pub copy_nonces: Vec<u64>,
-    pub opening: mikros::packed_opening::Proof,
+    pub opening: mikros::pcs::pack::packed_opening::Proof,
     pub opening_nonces: Vec<u64>,
     pub witness_pcs: Vec<u8>,
     pub public_pcs: Vec<u8>,
@@ -279,7 +279,7 @@ fn prove_with_copy<W: Serialize, T>(
     event("online_opening_reduction");
     let t = Instant::now();
     let mut och = GrindingChallenger::prover(parent);
-    let (opening, terminal) = mikros::packed_opening::prove(
+    let (opening, terminal) = mikros::pcs::pack::packed_opening::prove(
         &[(&owned, &claims.witness), (&s.public, &claims.public)],
         &mut och,
     )?;
@@ -413,7 +413,7 @@ fn verify_with_copy<W>(
     parent.merge_child(cc);
     let t = Instant::now();
     let mut och = GrindingChallenger::verifier(parent, &p.opening_nonces);
-    let terminal = mikros::packed_opening::verify(
+    let terminal = mikros::pcs::pack::packed_opening::verify(
         &[log_z, log_p],
         &[&claims.witness, &claims.public],
         &p.opening,

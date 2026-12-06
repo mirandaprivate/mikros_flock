@@ -10,7 +10,7 @@ use flock_core::{
     pcs::functional::{TensorClaim, row_weights},
 };
 use flock_field::{F128, F256Unreduced};
-use mikros::{MatrixClaim, multiple_field_image as image, packed_opening};
+use mikros::{MatrixClaim, circuit::multiple::field_matrix as image, pcs::pack::packed_opening};
 use mikros_permutation::field::SmallField;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};

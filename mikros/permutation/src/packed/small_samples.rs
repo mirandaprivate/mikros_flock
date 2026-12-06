@@ -33,7 +33,7 @@ pub(super) mod parents32;
     target_feature = "avx512f",
     target_feature = "vpclmulqdq"
 ))]
-mod parents64;
+pub(super) mod parents64;
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
@@ -875,16 +875,6 @@ pub(super) fn compact_samples_enabled(prev: &Polys) -> bool {
 #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
 pub(super) mod k16_tower;
 
-pub(super) fn columns_and_samples(
-    prev: &Polys,
-    parent: &Polys,
-    domain: &Domain,
-    point: &[F128],
-    powers: &[F128],
-) -> (Vec<F128>, Vec<F128>) {
-    columns_and_samples_impl::<false>(prev, parent, domain, point, powers).0
-}
-
 /// The extension tree already evaluated the top parents at the fingerprint.
 /// Row aggregation commutes with this evaluation, and the supplementary
 /// samples only require the children.
@@ -1036,25 +1026,13 @@ pub(super) fn k16_evaluated_columns_and_quotient(
     (columns, quotient)
 }
 
-#[cfg(test)]
-pub(super) fn profile_columns_and_samples(
+pub(super) fn columns_and_samples(
     prev: &Polys,
     parent: &Polys,
     domain: &Domain,
     point: &[F128],
     powers: &[F128],
-) -> ((Vec<F128>, Vec<F128>), f64) {
-    columns_and_samples_impl::<true>(prev, parent, domain, point, powers)
-}
-
-fn columns_and_samples_impl<const PROFILE: bool>(
-    prev: &Polys,
-    parent: &Polys,
-    domain: &Domain,
-    point: &[F128],
-    powers: &[F128],
-) -> ((Vec<F128>, Vec<F128>), f64) {
-    let start = PROFILE.then(std::time::Instant::now);
+) -> (Vec<F128>, Vec<F128>) {
     let degree = 2 * prev.degree;
     #[cfg(all(
         target_arch = "aarch64",
@@ -1063,23 +1041,12 @@ fn columns_and_samples_impl<const PROFILE: bool>(
     ))]
     if prev.bits == 8 && matches!(prev.degree, 4 | 8) && point.len() >= 9 {
         let columns = aggregate_small::bit_planes(parent, domain.kappa, domain.base, point, powers);
-        let columns_ms = start.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1000.0);
-        return (
-            (
-                columns,
-                k8_tower64::fingerprint(prev, domain, point, powers),
-            ),
-            columns_ms,
-        );
+        return (columns, k8_tower64::fingerprint(prev, domain, point, powers));
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     if cfg!(target_endian = "little") && prev.bits == 16 && prev.degree >= 2 && point.len() >= 9 {
         let columns = aggregate_small::bit_planes(parent, domain.kappa, domain.base, point, powers);
-        let columns_ms = start.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1000.0);
-        return (
-            (columns, k16_tower::fingerprint(prev, domain, point, powers)),
-            columns_ms,
-        );
+        return (columns, k16_tower::fingerprint(prev, domain, point, powers));
     }
     let mut top = vec![F256Unreduced::ZERO; domain.kappa];
     let columns = aggregate_small::bit_planes_with_top(
@@ -1096,7 +1063,6 @@ fn columns_and_samples_impl<const PROFILE: bool>(
     let retained = degree - 1;
     let mut top: Vec<_> = top.into_iter().map(F256Unreduced::reduce).collect();
     domain.expand_extension_coset(&mut top);
-    let columns_ms = start.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1000.0);
     let fallback = || match prev.bits {
         8 => {
             #[cfg(target_arch = "aarch64")]
@@ -1131,7 +1097,7 @@ fn columns_and_samples_impl<const PROFILE: bool>(
     for (sample, high) in samples.iter_mut().zip(top) {
         *sample += high * powers[retained];
     }
-    ((columns, samples), columns_ms)
+    (columns, samples)
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]

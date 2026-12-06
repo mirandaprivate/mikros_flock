@@ -1,4 +1,5 @@
-//! Single-instance PLONK copy argument over the position/value subfield.
+//! Copy constraints in Algorithm 5 (`alg:single-instance-packing`). The packed
+//! permutation proof (Algorithm 3, `alg:permutation`) uses the position/value subfield.
 //! All private wire and permuted-position terminals are deferred PCS claims.
 //! Fixed position-label interpolation is public circuit preprocessing. Applying
 //! current witness/I/O bits and constructing their coefficients remains online.

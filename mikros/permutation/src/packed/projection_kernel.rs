@@ -248,6 +248,38 @@ pub(super) fn project_dense(
     out: &mut [MaybeUninit<F128>],
     parents: Option<&mut [MaybeUninit<F128>]>,
 ) -> bool {
+    project_dense_inner(bytes, input_bytes, basis, constant, out, parents, None)
+}
+
+/// Generate K64 degree-two coefficients in registers as each GFNI tile consumes them.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+pub(super) fn project_k64_parents(
+    leaves: &[u8],
+    basis: &[F128],
+    constant: F128,
+    out: &mut [MaybeUninit<F128>],
+    parents: Option<&mut [MaybeUninit<F128>]>,
+    reduction: (u64, u64),
+) -> bool {
+    if !out.len().is_multiple_of(64) {
+        return false;
+    }
+    project_dense_inner(leaves, 16, basis, constant, out, parents, Some(reduction))
+}
+
+fn project_dense_inner(
+    bytes: &[u8],
+    input_bytes: usize,
+    basis: &[F128],
+    constant: F128,
+    out: &mut [MaybeUninit<F128>],
+    parents: Option<&mut [MaybeUninit<F128>]>,
+    _reduction: Option<(u64, u64)>,
+) -> bool {
     if !matches!(input_bytes, 16 | 32)
         || basis.len() != input_bytes * 8
         || out.len().checked_mul(input_bytes) != Some(bytes.len())
@@ -273,6 +305,13 @@ pub(super) fn project_dense(
             if skip_zero && zero_tile(input) {
                 out.fill(MaybeUninit::new(constant));
                 return true;
+            }
+            #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+            if let Some(reduction) = _reduction {
+                // SAFETY: K64 dispatch checked the ISA and complete 64-row tiles.
+                // Each 16-byte output is generated from two source words.
+                unsafe { native::chunk_dense_k64(input, &maps, constant, out, reduction) };
+                return false;
             }
             // SAFETY: available() checked the required ISA. Each input row
             // maps to one output slot, and all parallel output chunks are
@@ -371,6 +410,94 @@ pub fn project_bit_linear_pair(
             b_out.set_len(rows);
         }
         Some(((a_out, b_out), sums.map(F256Unreduced::reduce)))
+    }
+}
+
+/// Evaluate a binary-linear map of each 128-bit row. When supplied, apply
+/// the tensor row weights inside the same tile as the projection.
+/// Returns `None` when the native kernel cannot process the input.
+pub fn project_bit_linear_dense(
+    words: &[F128],
+    basis: &[F128; 128],
+    weights: Option<&[F128]>,
+) -> Option<Vec<F128>> {
+    const TILE_ROWS: usize = 1024;
+    let rows = words.len();
+    if rows < TILE_ROWS || weights.is_some_and(|weights| weights.len() != rows) || !available() {
+        return None;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = basis;
+        None
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: On x86_64 F128 stores two little-endian u64s with no padding.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), std::mem::size_of_val(words))
+        };
+        let maps = matrices(basis);
+        let mut out = Vec::with_capacity(rows);
+        out.spare_capacity_mut()[..rows]
+            .par_chunks_mut(TILE_ROWS)
+            .enumerate()
+            .for_each(|(tile, out)| {
+                let first = tile * TILE_ROWS;
+                let end = first + out.len();
+                // SAFETY: available() checked the GFNI kernel's ISA, and
+                // each tile has exactly one complete input row per output.
+                unsafe {
+                    native::chunk_dense(
+                        &bytes[16 * first..16 * end],
+                        16,
+                        basis,
+                        &maps,
+                        F128::ZERO,
+                        out,
+                    );
+                }
+                if let Some(weights) = weights {
+                    // SAFETY: The dense kernel initialized every destination.
+                    let values = unsafe {
+                        std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<F128>(), out.len())
+                    };
+                    scale_rows(values, &weights[first..end]);
+                }
+            });
+        // SAFETY: Rayon has joined all jobs and all rows are initialized.
+        unsafe { out.set_len(rows) };
+        Some(out)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn scale_rows(values: &mut [F128], weights: &[F128]) {
+    #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+    {
+        use flock_field::gf2_128::x86_64::{f128x4_loadu, ghash_mul_x4};
+        use std::arch::x86_64::_mm512_storeu_si512;
+
+        let (values, tail) = values.as_chunks_mut::<4>();
+        let (weights, tail_weights) = weights.as_chunks::<4>();
+        for (values, weights) in values.iter_mut().zip(weights) {
+            // SAFETY: The build enables AVX-512/VPCLMUL and the arrays hold
+            // four initialized F128 elements each.
+            unsafe {
+                let product = ghash_mul_x4(
+                    f128x4_loadu(values.as_ptr()),
+                    f128x4_loadu(weights.as_ptr()),
+                );
+                _mm512_storeu_si512(values.as_mut_ptr().cast(), product);
+            }
+        }
+        for (value, &weight) in tail.iter_mut().zip(tail_weights) {
+            *value *= weight;
+        }
+    }
+    #[cfg(not(all(target_feature = "avx512f", target_feature = "vpclmulqdq")))]
+    for (value, &weight) in values.iter_mut().zip(weights) {
+        *value *= weight;
     }
 }
 
@@ -518,13 +645,14 @@ mod native {
     /// Map a complete 64-row tile. DENSE stores all rows in physical order;
     /// otherwise a and b receive the 32 even and 32 odd rows, respectively.
     #[target_feature(enable = "gfni,avx512f,avx512bw")]
-    unsafe fn tile<const DENSE: bool>(
+    unsafe fn tile<const DENSE: bool, const K64_PARENTS: bool>(
         bytes: *const u8,
         input_bytes: usize,
         maps: &[MatrixBlock],
         constant: F128,
         a: *mut MaybeUninit<F128>,
         b: *mut MaybeUninit<F128>,
+        _reduction: (u64, u64),
     ) {
         // SAFETY: caller supplies 64 complete rows of input_bytes bytes. DENSE requires
         // 64 writable outputs in a and never uses b; otherwise each pointer
@@ -532,10 +660,22 @@ mod native {
         // initialize exactly 1024 output bytes in total. No prior output is read.
         unsafe {
             let mut converted = [_mm512_setzero_si512(); 16];
+            #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+            let (modulus, reciprocal) = (
+                _mm512_set1_epi64(_reduction.0 as i64),
+                _mm512_set1_epi64(_reduction.1 as i64),
+            );
             for (block, map) in maps.iter().enumerate() {
                 let rows: [__m512i; 16] = std::array::from_fn(|i| {
                     if input_bytes == 16 {
-                        _mm512_loadu_si512(bytes.add(64 * i).cast())
+                        let rows = _mm512_loadu_si512(bytes.add(64 * i).cast());
+                        #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+                        if K64_PARENTS {
+                            return super::super::small_samples::parents64::multiply_register(
+                                rows, modulus, reciprocal,
+                            );
+                        }
+                        rows
                     } else if input_bytes == 32 {
                         // Two loads contain the two halves of four 32-byte
                         // rows. Separate equal halves into four 128-bit lanes.
@@ -595,13 +735,14 @@ mod native {
         for pair in (0..full).step_by(32) {
             // SAFETY: one tile consumes 32 pairs within the complete prefixes.
             unsafe {
-                tile::<false>(
+                tile::<false, false>(
                     bytes.as_ptr().add(2 * pair * input_bytes),
                     input_bytes,
                     maps,
                     constant,
                     a.as_mut_ptr().add(pair),
                     b.as_mut_ptr().add(pair),
+                    (0, 0),
                 )
             };
         }
@@ -639,13 +780,14 @@ mod native {
             // SAFETY: this tile reads 64 complete rows and writes their 64
             // exclusive output slots. The DENSE instantiation never uses b.
             unsafe {
-                tile::<true>(
+                tile::<true, false>(
                     bytes.as_ptr().add(row * input_bytes),
                     input_bytes,
                     maps,
                     constant,
                     out.as_mut_ptr().add(row),
                     std::ptr::null_mut(),
+                    (0, 0),
                 )
             };
         }
@@ -663,6 +805,31 @@ mod native {
                 }
             }
             destination.write(value);
+        }
+    }
+
+    #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+    #[target_feature(enable = "gfni,avx512f,avx512bw,vpclmulqdq")]
+    pub(super) unsafe fn chunk_dense_k64(
+        bytes: &[u8],
+        maps: &[MatrixBlock],
+        constant: F128,
+        out: &mut [MaybeUninit<F128>],
+        reduction: (u64, u64),
+    ) {
+        for row in (0..out.len()).step_by(64) {
+            // SAFETY: caller supplies complete 64-row tiles and one map.
+            unsafe {
+                tile::<true, true>(
+                    bytes.as_ptr().add(row * 16),
+                    16,
+                    maps,
+                    constant,
+                    out.as_mut_ptr().add(row),
+                    std::ptr::null_mut(),
+                    reduction,
+                );
+            }
         }
     }
 }

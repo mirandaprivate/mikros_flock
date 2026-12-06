@@ -238,7 +238,7 @@ pub fn public_claims<C: Challenger>(
 pub struct Proof {
     pub commitment: Commitment,
     pub hadamard: mikros::hadamard::Proof,
-    pub lincheck: mikros::e2e_lincheck::Proof,
+    pub lincheck: mikros::circuit::lincheck::Proof,
     pub nonces: Vec<u64>,
     pub pcs: merged_tensor::Proof,
 }
@@ -308,7 +308,7 @@ pub fn prove(
     .map_err(|e| format!("single Hadamard: {e:?}"))?;
     let hadamard_ms = ms(t);
     let t = Instant::now();
-    let (lincheck, mut claims) = mikros::e2e_lincheck::prove(
+    let (lincheck, mut claims) = mikros::circuit::lincheck::prove(
         matrix,
         &prepared.0,
         view.nu,
@@ -371,7 +371,7 @@ pub fn verify(
     let mut ch = GrindingChallenger::verifier(bind(kind, view, &proof.commitment), &proof.nonces);
     let terminal = mikros::verify(&proof.hadamard, view.r1cs.m, &mut ch)
         .map_err(|e| format!("single Hadamard verification: {e:?}"))?;
-    let mut claims = mikros::e2e_lincheck::verify(
+    let mut claims = mikros::circuit::lincheck::verify(
         matrix,
         view.nu,
         1,

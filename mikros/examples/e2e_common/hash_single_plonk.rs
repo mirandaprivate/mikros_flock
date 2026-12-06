@@ -1,5 +1,6 @@
-//! Single hash PLONK from Section 6: five weighted gate reductions, packed
-//! copy permutation, and separate native PCS openings for witness/public data.
+//! SNARK protocol for PLONK with a single instance (Algorithm 5,
+//! `alg:single-instance-packing`), applied to a hash circuit. The witness and
+//! public tables have separate native PCS openings.
 #[path = "../e2e_single_plonk/copy.rs"]
 pub mod copy;
 #[path = "../e2e_single_plonk/fixture.rs"]
@@ -132,7 +133,7 @@ pub struct Proof<W = copy::SingleProof> {
     pub copy: W,
     pub gate_nonces: Vec<u64>,
     pub copy_nonces: Vec<u64>,
-    pub opening: mikros::packed_opening::Proof,
+    pub opening: mikros::pcs::pack::packed_opening::Proof,
     pub opening_nonces: Vec<u64>,
     pub witness_pcs: merged_tensor::Proof,
     pub public_pcs: merged_tensor::Proof,
@@ -280,7 +281,7 @@ fn prove_impl<W: Serialize>(
     let terminal_claims_blake3 = digest(&(&claims.witness, &claims.public));
     let t = Instant::now();
     let mut och = GrindingChallenger::prover(parent);
-    let (opening, terminal) = mikros::packed_opening::prove(
+    let (opening, terminal) = mikros::pcs::pack::packed_opening::prove(
         &[(&owned, &claims.witness), (&s.public, &claims.public)],
         &mut och,
     )?;
@@ -442,7 +443,7 @@ fn verify_impl<W>(
     parent.merge_child(gc);
     parent.merge_child(cc);
     let mut och = GrindingChallenger::verifier(parent, &p.opening_nonces);
-    let terminal = mikros::packed_opening::verify(
+    let terminal = mikros::pcs::pack::packed_opening::verify(
         &[log_z, log_p],
         &[&claims.witness, &claims.public],
         &p.opening,

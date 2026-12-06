@@ -1,4 +1,5 @@
-//! Packed binary R1CS with authenticated A/B matrix evaluations and C=I.
+//! R1CS with packing across instances (Algorithm 6, `alg:multiple-instance-packing`),
+//! with authenticated A/B matrix evaluations and C=I.
 //!
 //! The caller binds the statement and commitments before entering this
 //! reduction. It then authenticates both matrix claims and every witness claim.
@@ -11,7 +12,7 @@ use crate::e2e_common::{
 use flock_core::{challenger::Challenger, pcs::functional::TensorClaim, r1cs::SparseBinaryMatrix};
 use mikros::{
     MatrixClaim, hadamard,
-    multiple_image::{self, BatchClaims, BatchProof, MatrixEvaluation},
+    circuit::multiple::matrix::{self as multiple_image, BatchClaims, BatchProof, MatrixEvaluation},
 };
 use serde::{Deserialize, Serialize};
 

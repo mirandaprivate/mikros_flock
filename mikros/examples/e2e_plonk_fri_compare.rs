@@ -1,5 +1,5 @@
 //! Compare Mikros with additive FRI against native FLOCK public-CSC R1CS.
-//! The Python bench driver launches one backend per process.
+//! The Cargo bench driver launches one backend per process.
 #![recursion_limit = "256"]
 #![allow(dead_code)]
 

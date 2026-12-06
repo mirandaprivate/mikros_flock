@@ -50,7 +50,7 @@ fn peak_rss_kib() -> Option<u64> {
 
 /// [1, a_0..a_(N/2-1), b_0..b_(N/2-1), gate_0..gate_(N-1), zeros].
 /// The 2N+1 live variables occupy one 4N-row matrix, not repeated small blocks.
-fn row_columns(c: &Circuit, row: usize, left: bool) -> ([usize; 2], usize) {
+pub(super) fn row_columns(c: &Circuit, row: usize, left: bool) -> ([usize; 2], usize) {
     if c.near_full {
         if row <= fixture::near_full_circuit::INPUTS {
             return ([if left { row } else { 0 }, 0], 1);
@@ -272,7 +272,7 @@ fn packed(rows: usize, value: impl Fn(usize) -> bool + Sync) -> Vec<F128> {
     words
 }
 
-fn witness(c: &Circuit) -> Vec<F128> {
+pub(super) fn witness(c: &Circuit) -> Vec<F128> {
     if c.near_full {
         let mut words = fixture::near_full_circuit::compact_witness(c.log_gates, c.seed);
         words.resize(witness_words(c), F128::ZERO);

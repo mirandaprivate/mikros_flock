@@ -1,0 +1,14 @@
+Binary Hadamard | N = 2^30 | 1 thread(s)
+
+System                Prover (ms)   Verifier (ms)   Proof (KiB)     RAM (MiB)   Samples
+--------------------------------------------------------------------------------------
+Mikros                    719.088           0.039         4.773        908.09        10
+FLOCK skip-7              945.107           0.397         4.797        779.71        10
+Binius SFF             104952.620           0.039         1.469      12674.52         1
+
+FLOCK/Mikros prover time: 1.314x
+prover. PIOP reduction only, excluding preparation, serialization, source checks and PCS.
+ram. Median of 3 cold VmHWM readings immediately after proving for Mikros and FLOCK. Binius uses its single cold proof.
+sampling. 10 timed proofs after one warmup for Mikros and FLOCK. One cold proof for Binius.
+verifier. Reduction replay only. Binius switchover 6 uses seven small-field folds and keeps every sumcheck round.
+Worker CPU affinity: 27

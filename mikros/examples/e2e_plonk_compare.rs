@@ -66,7 +66,7 @@ struct Proof {
     copy: CopyProof,
     gate_nonces: Vec<u64>,
     copy_nonces: Vec<u64>,
-    opening: Option<mikros::packed_opening::Proof>,
+    opening: Option<mikros::pcs::pack::packed_opening::Proof>,
     opening_nonces: Vec<u64>,
     witness_pcs: merged_tensor::Proof,
     public_pcs: merged_tensor::Proof,
@@ -339,7 +339,7 @@ fn run(s: &Setup) -> Result<serde_json::Value, String> {
     let t = Instant::now();
     let (opening, opening_nonces, terminals, mut parent) = if system == System::Mikros {
         let mut och = GrindingChallenger::prover(parent);
-        let (proof, terminal) = mikros::packed_opening::prove(
+        let (proof, terminal) = mikros::pcs::pack::packed_opening::prove(
             &[(&z, &claims.witness), (public, &claims.public)],
             &mut och,
         )?;
@@ -546,7 +546,7 @@ fn verify_with_timings(
     let (terminals, mut parent) = if system == System::Mikros {
         let opening = p.opening.as_ref().ok_or("missing Mikros packed opening")?;
         let mut och = GrindingChallenger::verifier(parent, &p.opening_nonces);
-        let terminal = mikros::packed_opening::verify(
+        let terminal = mikros::pcs::pack::packed_opening::verify(
             &[log_z, log_pub],
             &[&claims.witness, &claims.public],
             opening,
@@ -734,9 +734,9 @@ mod evidence_tests {
             hadamards: vec![],
         });
         let copy = CopyProof::Multiple(copy::MultipleProof {
-            product: mikros::extension_product::Proof {
+            product: mikros::grand_product::Proof {
                 root: F128::ONE,
-                trees: std::array::from_fn(|_| mikros::extension_product::TreeProof {
+                trees: std::array::from_fn(|_| mikros::grand_product::TreeProof {
                     layers: vec![],
                 }),
             },
