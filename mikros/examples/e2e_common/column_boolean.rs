@@ -1,10 +1,11 @@
-//! Packed R1CS: independent Hadamards, shared row queries, column projection.
-//! Public CSC checks the matrix endpoints directly. All witness endpoints,
-//! including C=I, are authenticated by the original native PCS commitment.
+//! R1CS with packing across instances and public matrix evaluation, based on
+//! Algorithm 6 (`alg:multiple-instance-packing`). The verifier evaluates matrix
+//! claims directly and authenticates the witness claims against the original
+//! commitment. The output matrix is the identity.
 use super::{TreeFixture, TreeVerifier, batched_boolean::TransposedWitness};
 use flock_core::{challenger::Challenger, lincheck::LincheckCircuit, pcs::functional::TensorClaim};
 use flock_field::F128;
-use mikros::{MatrixClaim, hadamard, multiple_image};
+use mikros::{MatrixClaim, circuit::multiple::matrix as multiple_image, hadamard};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 

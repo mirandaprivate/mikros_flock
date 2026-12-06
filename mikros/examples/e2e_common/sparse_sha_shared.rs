@@ -18,7 +18,10 @@ use flock_prover::r1cs_hashes::sha2::{
     build_sparse_compact_block_r1cs, build_sparse_compact_block_witness,
 };
 use grinding::GrindingChallenger;
-use mikros::{multiple_image as image, packed_sources as packed, sparse_lookup as sparse};
+use mikros::{
+    circuit::multiple::matrix as image, lookup::sparse_matrix as sparse,
+    pcs::pack::packed_sources as packed,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;

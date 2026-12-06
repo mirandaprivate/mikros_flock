@@ -48,11 +48,23 @@ pub fn hadamard_wide_certificate(
     match bits {
         32 => aggregate_stream32::hadamard(a, b, rows, domain(bits).ok()?.as_ref()),
         64 => {
-            let [c0, c1, h0] = aggregate_stream64::hadamard(a, b, rows)?;
+            let [c0, c1, h0, _, _] = aggregate_stream64::hadamard::<false>(a, b, &[], rows)?;
             Some((vec![c0, c1], vec![h0]))
         }
         _ => None,
     }
+}
+
+/// Produce the K64 certificate and independently aggregate both supplied
+/// output columns in the same scan. The caller checks their projection using
+/// the transcript's column weights.
+pub fn hadamard_k64_certificate_with_output(
+    a: &[F128],
+    b: &[F128],
+    c: &[F128],
+    rows: &[[F128; 2]],
+) -> Option<[F128; 5]> {
+    aggregate_stream64::hadamard::<true>(a, b, c, rows)
 }
 
 /// Precompute public interpolation and tower-basis tables for Hadamard.

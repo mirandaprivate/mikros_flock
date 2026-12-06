@@ -5,6 +5,10 @@ See [PACKED.md](PACKED.md) for the protocol and [the repository README](../../RE
 for experiments. The crate shares FLOCK's field, transcript, and PCS types.
 The `permutation` module also provides the legacy reduction for comparisons.
 
+The appendix's indexed lookup implementation lives in
+[`../src/lookup/indexed.rs`](../src/lookup/indexed.rs). It shares the packed
+permutation kernels in this crate and is available as `mikros::lookup::indexed`.
+
 `permutation::{Statement, prove, prove_profiled, verify}` preserves the standalone
 digest-bound protocol. Its returned source claims still require a PCS.
 

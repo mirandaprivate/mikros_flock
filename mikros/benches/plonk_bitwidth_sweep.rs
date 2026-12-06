@@ -1,5 +1,12 @@
 #![recursion_limit = "256"]
 
+#[path = "support/bench.rs"]
+mod bench;
+#[path = "support/bitwidth_sweeps.rs"]
+mod bitwidth_sweeps;
+#[allow(dead_code)]
+#[path = "support/circuit_driver.rs"]
+mod circuit_driver;
 #[allow(dead_code)]
 #[path = "support/paper_entry.rs"]
 mod paper_entry;
@@ -8,9 +15,8 @@ mod paper_entry;
 mod worker;
 
 fn main() {
-    paper_entry::run_driver(
-        "plonk_bitwidth_sweep_bench.py",
-        "plonk-bitwidth-sweep",
+    paper_entry::run_native(
+        |args, executable| bitwidth_sweeps::run(bitwidth_sweeps::Sweep::Sizes, args, executable),
         worker::run_with_args,
     );
 }

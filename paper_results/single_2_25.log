@@ -1,0 +1,44 @@
+paper-single-instance | N = 2^25 | 1 thread(s)
+33554432 genuine gates, 134217728 native R1CS rows.
+Mikros plonk with additive FRI against public-CSC FLOCK R1CS with native Ligerito Fast.
+System                    Prover (ms)   Verifier (ms)   Proof (KiB)     RAM (MiB)  Samples
+Mikros + FRI                12223.306          24.768      1094.297       6782.70 1
+FLOCK skip-7                10335.871        4512.917       426.494       7849.20 1
+
+FLOCK/Mikros prover time  0.846x
+
+Mikros constraint components
+Component                   Prover (ms)   Verifier (ms)   Proof (KiB)
+Gate constraint                 306.105           0.673        23.871
+Permutation argument           7093.819           2.685       560.504
+Shared PCS / other             4823.382          21.410       509.922
+Permutation includes online copy preparation, the PIOP and public PCS opening.
+
+Prover phases, median ms
+Phase                            Mikros + FRI     FLOCK skip-7
+commit_ms                              95.480           83.435
+copy_ms                              5468.156                -
+copy_prepare_ms                      1016.054                -
+gates_ms                              306.105          136.150
+lincheck_input_ms                           -           23.238
+lincheck_ms                                 -         8839.524
+matrix_apply_ms                             -          835.762
+packed_opening_ms                    4705.551                -
+public_pcs_open_ms                    609.609                -
+release_ms                              0.004                -
+serialization_ms                        0.735            0.160
+witness_pcs_open_ms                    21.321          412.052
+
+Verifier phases, median ms
+Phase                            Mikros + FRI     FLOCK skip-7
+copy_ms                                 0.591                -
+gate_ms                                 0.673                -
+gates_ms                                    -            0.406
+lincheck_ms                                 -         4508.256
+opening_ms                             18.914                -
+public_pcs_ms                           2.094                -
+witness_pcs_ms                          1.190            3.641
+
+Times are medians and exclude warmups. RAM is whole-process GNU time maximum RSS.
+Warmups 0 | measured proofs per worker 1 | CPU affinity [24]
+All proofs passed full verification and transcript agreement.

@@ -3,32 +3,28 @@ name = "mikros"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Binary univariate Hadamard PIOP over GF(256) and a matched Flock comparison."
+description = "Packed proof building blocks and circuit reductions over binary fields."
 
 [dependencies]
-flock-core = { path = "../crates/flock-core" }
+flock-core = { path = "../flock/crates/flock-core" }
 flock-field = { workspace = true }
 flock-hash = { workspace = true }
 flock-multilinear = { workspace = true }
 flock-parallel = { workspace = true }
 flock-transcript = { workspace = true }
+mikros-permutation = { path = "permutation" }
 rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-mikros-permutation = { path = "permutation" }
-mikros-raafold = { path = "raafold" }
-mikros-fri = { path = "fri" }
-mikros-whir = { path = "whir" }
+mikros-fri = { path = "pcs/fri" }
 ark-std = "0.5"
-flock-prover = { path = "../crates/flock-prover" }
+flock-prover = { path = "../flock/crates/flock-prover" }
 blake3 = { workspace = true }
 bincode = { workspace = true }
-
-[[bench]]
-name = "hadamard_vs_flock"
-harness = false
+libc = "0.2"
+sha2 = { workspace = true }
 
 [[bench]]
 name = "univariate_vs_flock"
@@ -44,10 +40,6 @@ harness = false
 
 [[bench]]
 name = "e2e_blake3"
-harness = false
-
-[[bench]]
-name = "single_hash_compare"
 harness = false
 
 [[bench]]
@@ -68,6 +60,22 @@ harness = false
 
 [[bench]]
 name = "pio_bitwidth"
+harness = false
+
+[[bench]]
+name = "pio_bitwidth_compare"
+harness = false
+
+[[bench]]
+name = "inner_product_bitwidth"
+harness = false
+
+[[bench]]
+name = "hadamard_bitwidth"
+harness = false
+
+[[bench]]
+name = "permutation_bitwidth"
 harness = false
 
 [[bench]]
@@ -103,10 +111,6 @@ name = "plonk_bitwidth_sweep"
 harness = false
 
 [[bench]]
-name = "plonk_raafold"
-harness = false
-
-[[bench]]
 name = "plonk_fri"
 harness = false
 
@@ -115,7 +119,19 @@ name = "bitwidth_instances"
 harness = false
 
 [[bench]]
-name = "plonk_whir"
+name = "gruen_mikros"
+harness = false
+
+[[bench]]
+name = "flint_arithmetic"
+harness = false
+
+[[bench]]
+name = "plonky3_hadamard_summary"
+harness = false
+
+[[bench]]
+name = "soundness"
 harness = false
 
 [lints]

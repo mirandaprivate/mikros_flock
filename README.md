@@ -9,26 +9,12 @@ extension-field folding (`switchover`).
 
 | Path | Contents |
 |---|---|
-| `mikros/src/` | Packed Hadamard, inner-product, and multiple-instance reductions. |
-| `mikros/permutation/` | Packed permutation proof. |
-| `mikros/qafold/` | F65521 PCS with 8-to-1 packing and QAFold over F_(65521^8). |
-| `mikros/fri/` | Default binary PLONK PCS: packed F128 MLE openings with additive FRI. |
-| `mikros/raafold/` | Binary RAAFold PCS and GHASH/POLYVAL field adapter. |
-| `mikros/whir/` | Optional Plonky3 binary WHIR PCS with GHASH/tower conversion. |
-| `mikros/benches/plonk_fri.rs`, `plonk_raafold.rs`, `plonk_whir.rs` | Standalone PCS experiments using the shared binary PLONK driver. |
-| `mikros/permutation/src/indexed_lookup.rs` | Indexed lookup with public addresses and multiplicative counters. |
-| `mikros/benches/lookup_bitwidth.rs` | Lookup comparison across value bitwidths and witness sizes. |
-| `mikros/examples/e2e_hash_compare.rs` | End-to-end SHA-256, Keccak, and BLAKE3 comparisons. |
-| `mikros/examples/e2e_common/` | Shared circuit, witness, reduction, and PCS integration code. |
-| `mikros/benches/e2e_*.rs`, `binary_hadamard.rs` | Multiple-instance hash and Hadamard `cargo bench` entry points. |
-| `mikros/benches/multi_hash_fri_compare.rs` | Table 4: batches of 256 hashes with Mikros FRI versus native FLOCK. |
-| `mikros/benches/pio_bitwidth.rs` | Single-thread inner product, Hadamard product, and permutation across bitwidths. |
-| `mikros/benches/single_instance.rs` | Single-instance AND/XOR comparison and online permutation comparison. |
-| `mikros/benches/e2e_single_constraints.rs` | Historical single-instance comparison with native Ligerito Fast. |
-| `mikros/benches/paper_bench.py` | Process orchestration, measurement checks, and console/log reports. |
-| `mikros/benches/univariate_vs_flock.rs` | Binary Hadamard measurement worker. |
-| `mikros/binius_switchover_hadamard/` | Original Binius Hadamard comparison with a pinned upstream version. |
-| `crates/flock-*/` | FLOCK implementation, Ligerito PCS, and shared field and parallel kernels. |
+| [`mikros/`](mikros/README.md) | Proof components, circuit reductions, and PCS. |
+| [`mikros/benches/`](mikros/benches/) | Experiment entry points for `cargo bench`. |
+| [`flock/`](flock/) | FLOCK implementation and native PCS. |
+| [`baseline/`](baseline/) | Binius, BinarySpartan, Grüen, and other comparisons. |
+| [`paper_results/`](paper_results/) | Recorded experiment logs and tables. |
+| [`python/`](python/README.md) | Measurement CSVs and Matplotlib scripts. |
 
 ## Build
 
@@ -44,7 +30,9 @@ Run the following commands from the repository root in a Linux Bash shell.
 The hash and Hadamard experiments default to one thread pinned to one CPU and
 native CPU kernels. The recorded server runs used an Intel Xeon Gold 6342 with GFNI,
 AVX-512, and VPCLMULQDQ.
-Install Rust through rustup, a C/C++ build toolchain, Python 3.10 or newer, and GNU time.
+Install Rust through rustup, a C/C++ build toolchain, and GNU time. The benchmark
+drivers use Linux CPU affinity via `taskset`. Fetching the pinned Binius source
+also uses `curl` and `tar`.
 Native CPU code generation is enabled in `.cargo/config.toml`.
 
 ```bash
@@ -53,9 +41,11 @@ rustup toolchain install nightly-2026-03-21 --profile minimal
 
 ## Experiments
 
-The [BinarySpartan comparison](BinarySpartan/README.md) runs the vendored
+The [BinarySpartan comparison](baseline/binaryspartan/README.md) runs the vendored
 open-magnetar implementation on the same public binary R1CS as Mikros.
-The SHA-256 batch entry also compares FLOCK on the shared circuit.
+The SHA-256 batch entry also compares FLOCK on the shared circuit. The Cargo
+bench targets are `binaryspartan` for the single circuit and
+`binaryspartan_sha256` for the SHA-256 batch.
 
 Each experiment uses `cargo bench` to build and run its complete comparison.
 Use the Cargo profile shown with each command.
@@ -68,7 +58,7 @@ shown below; omitting it retains the earlier native-PCS comparison.
 The `single_hash_fri_compare` entry compares one call of each hash with Mikros's
 current additive-FRI backend against native FLOCK skip-7.
 The `multi_hash_fri_compare` entry uses Mikros FRI for the 256-instance comparison
-and refreshes the three root hash result logs for Table 4.
+and refreshes the three Table 4 hash logs in `paper_results/`.
 In the multiple-instance experiments, Mikros
 packs instances in groups of 128.
 Run the experiments sequentially. On Linux, a one-thread run selects the first
@@ -103,6 +93,7 @@ This compares Mikros's `pairreuse` kernel, FLOCK skip-7, and original Binius SFF
 The pinned Binius source is fetched if needed and built in a separate workspace
 before measurement. A prebuilt worker can be supplied with `--binius-bin PATH`;
 `--without-binius` explicitly selects a two-system comparison.
+`--setup-binius` prepares and verifies the original Binius source without running the benchmark.
 Binius uses native AES byte-sliced arithmetic and high-to-low evaluation.
 Its `switchover = 6` performs seven small-field folds before materializing the
 extension-field witness; all 30 sumcheck message rounds remain.
@@ -125,7 +116,7 @@ preprocessing and outer proof serialization are excluded. Logs report the
 median times, serialized proof bytes, whole-process peak RSS, and actual circuit
 dimensions. The shared PLONK fixture retains its minimum 2^15 packed-word domain;
 FLOCK likewise retains its native PCS capacity padding. Raw samples and optional
-tamper checks are saved alongside the readable log. Existing root logs are preserved.
+tamper checks are saved alongside the readable log.
 
 ### Table 4: batches of 256 hashes with FRI
 
@@ -143,7 +134,7 @@ and verification. The default is one prover thread, one verifier thread, and ten
 measurements after one warmup per system/hash. FRI parameters and their query-phase
 security scope are recorded in the raw metadata.
 
-After all three comparisons pass, this entry updates `e2e_flock_sha256.log`,
+After all three comparisons pass, this entry updates `paper_results/e2e_flock_sha256.log`,
 `e2e_flock_keccak.log`, and `e2e_flock_blake3.log`. Previous logs and raw measurements
 are retained under `target/paper-results/`; the combined report is
 `target/paper-results/multiple-hash-fri-vs-flock.log`. To keep a diagnostic run
@@ -155,15 +146,14 @@ use a separate `--output` path to preserve the current Table 4 logs.
 
 The hash, Hadamard and single-instance entries print an aligned table with prover time
 (ms), verifier time (ms), serialized proof size (KiB), RAM (MiB), and sample count,
-followed by the FLOCK/Mikros prover-time ratio. Hash and Hadamard reports are
-saved to the corresponding root `.log` listed below. New single-instance FRI
-reports are saved under `target/paper-results/`; no shell redirection is needed.
+followed by the FLOCK/Mikros prover-time ratio. The 256-instance hash and Hadamard
+reports default to `paper_results/`. New single-instance FRI reports default
+to `target/paper-results/`.
 Metadata and all samples are saved in the adjacent `.json` with the same stem
 (for example, `e2e_flock_sha256.log` and `e2e_flock_sha256.json`).
 Per-process output and diagnostics are retained under `target/paper-results/`.
-JSON sidecars and process diagnostics are local outputs excluded from Git;
-the repository retains only the five result logs listed below. Published logs
-use repository-relative paths. Source checksum manifests remain versioned.
+JSON sidecars and process diagnostics are local outputs excluded from Git.
+The published result logs below are in `paper_results/`.
 While workers run, standard error shows the system, current run, and phase.
 Every completed run reports its prover time, verifier time, and serialized
 proof size; warmup and RAM-only runs are labelled separately. These lines are
@@ -205,7 +195,7 @@ above; the single-circuit entry's options are described in Section 5.
 | `--reps N` | `10` | Mikros/FLOCK measured proofs per process; Binius always runs once. |
 | `--batches N` | `1` | E2E measurement processes per system; total samples = `reps * batches`. |
 | `--rss-runs N` | `3` | Separate Mikros/FLOCK Hadamard RAM measurements; Binius reuses its sole proof. |
-| `--output PATH.log` | Root log below | Set the report path and matching JSON sidecar. |
+| `--output PATH.log` | Experiment default | Set the report path and matching JSON sidecar. |
 | `--validate` | Off | Run additional E2E tamper checks outside measurements. |
 
 For a short check without replacing the paper logs:
@@ -255,7 +245,7 @@ Mikros has `N` gate equations and a `4N`-position copy domain. The report lists
 these sizes separately.
 
 When updating a server checkout, sync both `mikros/` and
-`crates/flock-core/src/lincheck.rs`. The latter includes the single-instance
+`flock/crates/flock-core/src/lincheck.rs`. The latter includes the single-instance
 (`n_outer = 1`) input-layout and folding support. The older byte-stripe path
 requires at least eight outer instances and will reject this experiment,
 regardless of the gate count.
@@ -263,9 +253,11 @@ regardless of the gate count.
 The entry prints both tables and writes them to
 `target/paper-results/single-fri-vs-flock-2-25.md`. The `.log` and `.json`
 files with the same stem contain phase metrics and raw measurements.
-The historical native-PCS result is in `single_2_25.log`.
-Its Mikros **Permutation argument** row includes online copy preparation,
-permutation proving, and the entire public PCS opening and verification.
+The verified server results are in [the single-instance log](paper_results/single_2_25.log)
+and [the Table 5 packed versus direct F128 comparison](paper_results/single_2_25_table.md).
+The Mikros **Permutation argument** row
+includes online copy preparation, permutation proving, and the entire public
+PCS opening and verification.
 That public opening authenticates both sigma and selector data and is counted
 once in this row. **Shared PCS/other** includes the combined packed-opening
 reduction, witness commitment/opening, and remaining online work. Per-sample
@@ -312,6 +304,7 @@ retains the earlier input layout. For a small check of the new layout, replace
 
 ```bash
 cargo +nightly-2026-03-21 bench --locked -p mikros --bench pio_bitwidth -- --cpu 8
+cargo +nightly-2026-03-21 bench --locked -p mikros --bench pio_bitwidth_compare -- --cpu 8
 ```
 
 The entry runs inner product, Hadamard product, and untagged permutation at
@@ -320,10 +313,16 @@ proof bytes, verifier time, and peak RSS in that order. The time medians pool
 two fresh processes with five measured proofs and two warmups each. Peak RSS
 is the median of three separate cold processes measured immediately after
 proving. Every proof is replayed and its terminal source claims are checked.
-The driver verifies the bundled paper source snapshot and builds three standalone
-workers with the pinned toolchain and benchmark profile. All three use the system
-allocator defaults. The table, raw records, and worker hashes are under
-`target/paper-results/pio-bitwidth/`. Use `single_instance` for Table 5.
+The first command reproduces the bundled paper snapshot. The comparison
+builds both versions and interleaves their samples. It saves timings, RSS, and
+proof receipt comparisons under `target/paper-results/pio-bitwidth-compare/`.
+Each current worker can also run directly:
+
+```bash
+cargo +nightly-2026-03-21 bench --locked -p mikros --bench inner_product_bitwidth -- --log-n 20 --bits 8
+cargo +nightly-2026-03-21 bench --locked -p mikros --bench hadamard_bitwidth -- --log-n 20 --bits 8
+cargo +nightly-2026-03-21 bench --locked -p mikros --bench permutation_bitwidth -- --log-n 20 --bits 8
+```
 
 ### 6. Bitwidth-aware indexed lookup
 
@@ -350,7 +349,7 @@ support base-field widths 1, 2, 4, 8 and 16; unsupported field towers are reject
 
 The entry prints each sample and a comparison table, and writes `lookup_bitwidth.log`, raw
 samples and summaries under `--out`. Use a new output directory for each run.
-These local results are excluded from Git and do not replace the five logs below.
+These local results are excluded from Git.
 
 ### 7. Binary Circuit SAT with 2^30 gates
 
@@ -405,7 +404,7 @@ are online. The comparable linear-reduction total includes challenge-dependent
 matrix preparation and input conversion; its statistics are computed from
 the per-sample sums. Results are printed and saved to
 `target/paper-results/circuit-sat-public-matrix-2-30.log`, with raw measurements
-alongside it. The existing PLONK comparison and root result logs are separate.
+alongside it.
 
 Use `--log-n`, `--threads`, `--reps`, `--warmups` and `--output` after `--`
 to change the run. A small complete-proof check is:
@@ -494,53 +493,22 @@ Skipped or incomplete cases retain an explicit status and reason: memory
 budget, unsupported PCS parameters, a resource-guard stop, worker error,
 pending or running. They have no measured metric values.
 
-Generate a four-panel overview and four individual metric plots:
+Use the separate [Python plotting tools](python/README.md) to export a sweep and
+render the four-panel overview plus individual metric plots:
 
 ```bash
-python3 -m pip install matplotlib
-python3 mikros/benches/plot_plonk_bitwidth_sweep.py \
-  target/paper-results/plonk-bitwidth-sweep/checkpoint.json \
-  --out target/paper-results/plonk-bitwidth-sweep/figures
+python3 python/plot.py --table plonk_bitwidth_sweep --panels
 ```
 
 Each plot has one line per field bitwidth and a logarithmic gate-count axis.
-Prover seconds and RAM GiB use logarithmic axes; proof KiB and verifier
-milliseconds use linear axes. Use `--prover-scale`, `--ram-scale`,
-`--proof-scale` or `--verifier-scale` with `linear` or `log` to change them.
-Unavailable points appear as gaps; values are never replaced by zero or
-interpolated. Exact missing-case reasons remain in the checkpoint.
-
-The script exports `plonk_bitwidth_sweep` and `plonk_bitwidth_{prover,ram,proof,verifier}`
-in PNG, PDF and SVG. `figures_manifest.json` records the source JSON SHA-256,
-sampling configuration, missing statuses and checksums of the figures.
-Figure metadata contains the experiment scope and source checksum, without
-machine names, user paths or timestamps. All sweep outputs stay under the
-ignored `target/` directory.
-
-## Optional binary PLONK with RAAFold
-
-This entry proves one connected circuit with alternating AND and XOR gates,
-including the copy/permutation argument and both packed PCS openings.
-It uses the two-accumulator RAA code with repetition four over GF(2^128).
-
-```bash
-cargo +nightly-2026-03-21 bench --locked -p mikros --bench plonk_raafold -- \
-  --log-n 30 --threads 64 --reps 1 --warmups 0
-```
-
-Use `--log-n 26` for a smaller run. The console table and `plonk_raafold.log`
-are written under `target/paper-results/plonk-raafold-2-<log-n>/`, together with
-raw measurements. Online time includes witness field conversion, commitment,
-gate and copy proofs, packed-opening reduction, both RAAFold Opening/Decide
-proofs, and serialization. Fixed public commitments and code setup are offline.
-The reported query budget assumes relative distance 0.19; this experimental
-profile does not certify finite-length code-sampling failure probabilities.
+Unavailable points appear as gaps. The checkpoint records the missing-case
+reasons, and the figure manifest records the source SHA-256 and SVG hashes.
 
 ## Default binary PLONK with additive FRI
 
 The `circuit_sat` and `single_instance` comparisons use this PCS for Mikros.
-This standalone entry uses the same circuit, gate/copy proofs and packed-opening reduction
-as the RAAFold entry. It authenticates the resulting 128-bit packed-word MLEs
+This standalone entry proves one binary AND/XOR circuit and authenticates the
+128-bit packed-word MLEs from its gate and copy arguments
 with Binius64's BaseFold MLE-check and additive FRI over GF(2^128).
 
 ```bash
@@ -554,25 +522,7 @@ circuit. Online time includes witness commitment, gate/copy proofs, packed
 opening, both complete PCS openings and serialization. Fixed public commitment
 and preprocessing are offline. The non-hiding FRI configuration uses rate 1/2
 and 241 queries: the 100-bit query-phase target excludes folding and other
-protocol errors. See [the PCS module](mikros/fri/README.md) for its interface.
-
-## Optional binary PLONK with WHIR
-
-This entry replaces the two packed-word PCS openings with Plonky3 0.8.0 binary
-WHIR. It uses the same circuit, permutation proof and packed-opening reduction
-as `plonk_fri`. Witness field conversion and both PCS openings are online;
-the fixed public commitment is offline.
-
-```bash
-RUSTFLAGS="-C target-cpu=native" cargo +nightly-2026-03-21 bench --locked -p mikros --bench plonk_whir -- \
-  --log-n 26 --threads 64 --reps 1 --warmups 0
-```
-
-Results are written to `target/paper-results/plonk-whir-2-<log-n>/plonk_whir.log`,
-with raw samples and configuration alongside. Use the same size, worker count,
-seed and sampling options with `plonk_fri` to compare the PCS choices.
-The [WHIR module](mikros/whir/README.md) describes field conversion, security
-parameters and standalone PCS tests. FRI remains the default for `circuit_sat`.
+protocol errors. See [the FRI backend](mikros/pcs/fri/README.md) for its interface.
 
 ## Witness bitwidth: single and 256-instance proofs
 
@@ -596,34 +546,47 @@ peak RSS, including setup and verification, rather than a prover-only reading.
 The default resource guard permits up to 300 GiB per experiment process and
 reserves 32 GiB of available host memory. Unavailable cases remain blank.
 
-The output directory contains `checkpoint.json`, `results.csv`, `summary.log`
-and PDF/PNG/SVG plots. Use `--resume` to reuse verified successful cases and
-retry incomplete cases. Plotting requires Matplotlib; use `--no-plots` to
-collect measurements without it and render later:
+The output directory contains `checkpoint.json`, `results.csv`, and `summary.log`.
+Use `--resume` to reuse verified successful cases and retry incomplete cases.
+Plot the recorded table with Matplotlib:
 
 ```bash
-python3 -m pip install matplotlib
-python3 mikros/benches/plot_bitwidth_instances.py \
-  --input target/paper-results/bitwidth-instances-2-20/checkpoint.json \
-  --out target/paper-results/bitwidth-instances-2-20/plots
+python3 python/plot.py --table bitwidth_instances --panels
 ```
+
+The separate FRI soundness calculator is available through
+`cargo +nightly-2026-03-21 bench --locked -p mikros --bench soundness -- --help`.
 
 ## Recorded results
 
-The logs below retain the paper results from one-thread server runs, with each
-worker pinned to one CPU. The hash logs record 256 instances and 10 measured
-proofs per system. The Hadamard log records its sampling plan and the separate
-peak memory measurements. The historical single-instance log uses Ligerito
-Fast in both systems. Single-instance FRI reports are written to
-`target/paper-results/`.
+These results come from verified server runs on an Intel Xeon Gold 6342 with
+one pinned worker per system. Hash batches have 256 instances and 10 measured
+proofs per system. Table 5 uses one cold proof per arm. Its separate
+[packed versus direct F128 comparison](paper_results/single_2_25_table.md)
+includes the online permutation PIOP without PCS.
 
-| Experiment | Cargo bench target | Default log / recorded results | Threads |
+| Experiment | Cargo bench invocation | Recorded log | Measurement date |
 |---|---|---|---|
-| SHA-256 | `e2e_sha256` | [e2e_flock_sha256.log](e2e_flock_sha256.log) | 1 |
-| Keccak | `e2e_keccak` | [e2e_flock_keccak.log](e2e_flock_keccak.log) | 1 |
-| BLAKE3 | `e2e_blake3` | [e2e_flock_blake3.log](e2e_flock_blake3.log) | 1 |
-| Binary Hadamard, 2^30 | `binary_hadamard` | [compare_hadamard_2_30.log](compare_hadamard_2_30.log) | 1 |
-| Single-instance AND/XOR, 2^25 (historical native PCS) | Previous `single_instance` | [single_2_25.log](single_2_25.log) | 1 |
+| SHA-256 ×256 | `--bench e2e_sha256 -- --pcs fri` | [e2e_flock_sha256.log](paper_results/e2e_flock_sha256.log) | 2026-12-06 |
+| Keccak-f[1600] ×256 | `--bench e2e_keccak -- --pcs fri` | [e2e_flock_keccak.log](paper_results/e2e_flock_keccak.log) | 2026-12-06 |
+| BLAKE3 ×256 | `--bench e2e_blake3 -- --pcs fri` | [e2e_flock_blake3.log](paper_results/e2e_flock_blake3.log) | 2026-12-06 |
+| Binary Hadamard, 2^30 | `--bench binary_hadamard` | [compare_hadamard_2_30.log](paper_results/compare_hadamard_2_30.log) | 2026-12-06 |
+| Single-instance AND/XOR, 2^25 | `--bench single_instance` | [single_2_25.log](paper_results/single_2_25.log) | 2026-12-06 |
+| Standalone PIOP bitwidth sweep, 2^20 | `--bench pio_bitwidth_compare` | [pio_bitwidth.log](paper_results/pio_bitwidth.log) | 2026-12-06 |
+
+Additional reports are stored locally under `target/paper-results/`.
+
+| Experiment | Local report |
+|---|---|
+| Single-instance SHA-256, Keccak, and BLAKE3 with FRI | `single-hash-fri-vs-flock.log` |
+| Standalone PIOP bitwidth sweep from the frozen paper source | `pio-bitwidth-paper.log` |
+| Binary copy-permutation PIOP at 2^20 positions | `permutation-piop-2-20.log` |
+| BinarySpartan comparison on a 2^25-gate public R1CS | `binaryspartan-2-25.log` |
+| BinarySpartan comparison for 256 SHA-256 compressions | `binaryspartan-sha256-256-1t.log` |
+
+The BinarySpartan reports use the independent open-magnetar implementation with
+BitPCS. Mikros uses Ligerito Fast in both reports, as does FLOCK in the SHA-256
+batch comparison.
 
 ## Acknowledgments and license
 

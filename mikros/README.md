@@ -1,25 +1,29 @@
 # Mikros implementation
 
-The crate implements packed Hadamard, inner-product, and multiple-instance
-reductions over binary fields. Build instructions and experiment entry points
-are in the [repository README](../README.md).
+The implementation follows the paper's building blocks and circuit reductions.
+Build instructions and experiment entry points are in the [repository README](../README.md).
 
 ## Structure
 
 | Path | Contents |
 |---|---|
-| `src/hadamard.rs` | Binary Hadamard reduction with packing factor 128. |
-| `src/univariate/` | GF(256) interpolation, lookup tables, and SIMD aggregation. |
-| `src/packed_ip.rs` | Packed inner-product reduction. |
-| `src/multiple_gate.rs`, `src/multiple_image.rs` | Multiple-instance gate and matrix reductions. |
-| `src/sparse_lookup.rs`, `src/packed_sources.rs` | Sparse-matrix lookup and packed commitment transport. |
-| `permutation/` | Packed permutation and bit-wiring reductions. |
-| `fri/` | Default binary PLONK PCS: packed F128 BaseFold MLE-check and additive FRI. |
-| `whir/` | Optional Plonky3 binary WHIR PCS over full F128 packed words. |
-| `examples/e2e_common/` | Circuit fixtures, shared PLONK driver and PCS integration. |
-| `benches/circuit_sat.rs`, `single_instance.rs` | Mikros PLONK + FRI versus FLOCK public-CSC R1CS + native PCS. |
-| `examples/e2e_hash_compare.rs` | SHA-256, Keccak, and BLAKE3 comparisons. |
-| `benches/univariate_vs_flock.rs` | Binary Hadamard comparison. |
+| [`src/inner_product/`](src/inner_product/) | Packed inner-product proof and its extension-field sumcheck tail. |
+| [`src/hadamard/`](src/hadamard/) | Binary, weighted, and general bitwidth Hadamard proofs, including interpolation and aggregation kernels. |
+| [`permutation/`](permutation/) | Packed permutation and bit-wiring reductions. |
+| `pcs/pack/` | Packed commitment layouts and opening reduction to ordinary F128 MLE claims. |
+| `pcs/fri/` | BaseFold MLE-check and additive FRI for packed F128 words. |
+| [`src/circuit/`](src/circuit/) | Lincheck and the packed multiple-instance gate and matrix reductions. |
+| [`src/lookup/`](src/lookup/) | Indexed lookup via packed permutation and sparse-matrix MLE authentication. |
+| `src/packing/`, `src/grand_product.rs` | Shared packing and equality-weight kernels, and the extension-field grand-product reduction. |
+| `src/legacy/` | Mixed-tensor Hadamard comparison. |
+| `examples/e2e_*/` | Circuit setup and composition, including single-instance PLONK and multiple-instance R1CS. |
+| `benches/` | Cargo benchmark entry points and experiment drivers. |
+
+Use `mikros::lookup::indexed` for the appendix protocol with public addresses
+and multiplicative counters. Use `mikros::lookup::sparse_matrix` for sparse
+matrix MLE authentication with committed timestamps. The arithmetic tables in
+`src/packing/binary_tables.rs` implement binary row projection and binding.
+The earlier WHIR experiment is archived in the [standalone lookup workspace](../baseline/lookup-whir/README.md).
 
 ## Hadamard API
 
@@ -37,9 +41,10 @@ available and falls back to lookup tables otherwise.
 
 Bind the public statement and input commitments to the challenger before the
 reduction, then authenticate all terminal claims with the PCS. The end-to-end
-binary PLONK examples compose these steps with packed F128 additive FRI.
-The FLOCK baseline and the hash/multiple-instance experiments use native
-Ligerito PCS. See [the FRI module](fri/README.md) for the opening interface.
+binary PLONK and FRI hash comparisons compose these steps with packed F128
+additive FRI. The FLOCK baseline and Mikros's native-PCS hash modes use
+Ligerito Fast from the shared FLOCK crates. See [the FRI backend](pcs/fri/README.md)
+for the opening interface.
 
 ## Tests
 

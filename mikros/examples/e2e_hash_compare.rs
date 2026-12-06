@@ -31,7 +31,7 @@ use flock_core::{
 use flock_field::F128;
 use flock_prover::prover::{UnionSlotProverInput, prove_fast_ligerito_union_circuit_with_skip};
 use hash_fixture::{HashFixture, HashKind};
-use mikros::multiple_image::public_csc::PackedPublicCsc;
+use mikros::circuit::multiple::matrix::public_csc::PackedPublicCsc;
 use serde_json::json;
 use std::{
     env,

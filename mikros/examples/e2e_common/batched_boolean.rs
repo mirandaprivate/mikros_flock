@@ -14,7 +14,7 @@ use flock_core::{
     pcs::functional::{TensorClaim, row_weights},
 };
 use flock_field::F128;
-use mikros::{MatrixClaim, packed_ip::extension, weighted_hadamard as wh};
+use mikros::{MatrixClaim, hadamard::weighted as wh, inner_product::packed::extension};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 

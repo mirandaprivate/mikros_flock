@@ -1,4 +1,5 @@
-//! Packed PLONK copy argument with b-bit values and public position digits.
+//! Copy constraints via the packed permutation proof (Algorithm 3,
+//! `alg:permutation`) with b-bit values and public position digits.
 //! All returned claims address the original raw packed PCS inputs. The verifier
 //! needs only the circuit, commitments' dimensions and proof messages.
 

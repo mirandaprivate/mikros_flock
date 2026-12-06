@@ -1,0 +1,15 @@
+SHA256 end-to-end | 256 instances | 1 thread(s)
+Mikros additive FRI over F2^128 and FLOCK native Ligerito Fast.
+
+System                Prover (ms)   Verifier (ms)   Proof (KiB)     RAM (MiB)   Samples
+--------------------------------------------------------------------------------------
+Mikros                     39.039          21.190       199.719        473.80        10
+FLOCK skip-7              214.507          40.787       306.589        609.11        10
+
+FLOCK/Mikros prover time: 5.495x
+prover. Online conversion, commitment, reductions, grinding and PCS openings. Offline setup and prepared-input clone excluded.
+ram. Maximum GNU time peak of measurement processes, including setup through verification.
+sampling. 10 timed proofs after 1 warmups in each of 1 process(es) per system
+verifier. Complete verification, including matrix, public I/O and PCS checks.
+Rejected mutations: 124
+Worker CPU affinity: 24

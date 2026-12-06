@@ -6,16 +6,16 @@ license = "MIT OR Apache-2.0"
 description = "Root-field Mikros permutation PIOP and committed word-wiring adapter."
 
 [dependencies]
-flock-core = { path = "../../crates/flock-core" }
-flock-field = { path = "../../crates/flock-field" }
-flock-multilinear = { path = "../../crates/flock-multilinear" }
-flock-transcript = { path = "../../crates/flock-transcript" }
+flock-core = { path = "../../flock/crates/flock-core" }
+flock-field = { workspace = true }
+flock-multilinear = { workspace = true }
+flock-transcript = { workspace = true }
 blake3 = { version = "1.5", features = ["rayon"] }
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
-flock-hash = { path = "../../crates/flock-hash" }
+flock-hash = { workspace = true }
 bincode = "1.3"
 
 [lints.clippy]

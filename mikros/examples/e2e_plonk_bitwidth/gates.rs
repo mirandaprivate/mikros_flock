@@ -1,4 +1,6 @@
-//! Five weighted Hadamard reductions for PLONK over an actual binary subfield.
+//! PLONK gate checks from Algorithm 5 (`alg:single-instance-packing`). The five
+//! weighted Hadamard invocations use Algorithm 2 (`alg:hadamard`) over the
+//! witness subfield.
 use super::{
     fixture::{Circuit, Claims},
     hadamard::{self, Claim},

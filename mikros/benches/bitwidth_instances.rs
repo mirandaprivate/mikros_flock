@@ -1,6 +1,13 @@
 //! Field-width sweep: single PLONK and 256-instance packed R1CS, both with F128 FRI.
 #![recursion_limit = "256"]
 
+#[path = "support/bench.rs"]
+mod bench;
+#[path = "support/bitwidth_sweeps.rs"]
+mod bitwidth_sweeps;
+#[allow(dead_code)]
+#[path = "support/circuit_driver.rs"]
+mod circuit_driver;
 #[allow(dead_code, unused_imports, unused_attributes)]
 #[path = "../examples/e2e_r1cs_bitwidth_fri.rs"]
 mod multiple_worker;
@@ -25,5 +32,10 @@ fn worker(mut args: Vec<String>) -> Result<(), String> {
 }
 
 fn main() {
-    paper_entry::run_driver("bitwidth_instances_bench.py", "bitwidth-instances", worker);
+    paper_entry::run_native(
+        |args, executable| {
+            bitwidth_sweeps::run(bitwidth_sweeps::Sweep::Instances, args, executable)
+        },
+        worker,
+    );
 }

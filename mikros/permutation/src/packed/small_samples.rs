@@ -33,7 +33,7 @@ pub(super) mod parents32;
     target_feature = "avx512f",
     target_feature = "vpclmulqdq"
 ))]
-mod parents64;
+pub(super) mod parents64;
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
@@ -741,28 +741,6 @@ pub(super) fn columns_and_samples(
     point: &[F128],
     powers: &[F128],
 ) -> (Vec<F128>, Vec<F128>) {
-    columns_and_samples_impl::<false>(prev, parent, domain, point, powers).0
-}
-
-#[cfg(test)]
-pub(super) fn profile_columns_and_samples(
-    prev: &Polys,
-    parent: &Polys,
-    domain: &Domain,
-    point: &[F128],
-    powers: &[F128],
-) -> ((Vec<F128>, Vec<F128>), f64) {
-    columns_and_samples_impl::<true>(prev, parent, domain, point, powers)
-}
-
-fn columns_and_samples_impl<const PROFILE: bool>(
-    prev: &Polys,
-    parent: &Polys,
-    domain: &Domain,
-    point: &[F128],
-    powers: &[F128],
-) -> ((Vec<F128>, Vec<F128>), f64) {
-    let start = PROFILE.then(std::time::Instant::now);
     let degree = 2 * prev.degree;
     let mut top = vec![F256Unreduced::ZERO; domain.kappa];
     let columns = aggregate_small::bit_planes_with_top(
@@ -779,7 +757,6 @@ fn columns_and_samples_impl<const PROFILE: bool>(
     let retained = degree - 1;
     let mut top: Vec<_> = top.into_iter().map(F256Unreduced::reduce).collect();
     domain.expand_extension_coset(&mut top);
-    let columns_ms = start.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1000.0);
     let fallback = || match prev.bits {
         8 => aggregate_byte_tower(prev, domain, point, powers, retained),
         16 => aggregate_coset_tiles::<2>(prev, domain, point, powers, retained, |a, b| {
@@ -799,7 +776,7 @@ fn columns_and_samples_impl<const PROFILE: bool>(
     for (sample, high) in samples.iter_mut().zip(top) {
         *sample += high * powers[retained];
     }
-    ((columns, samples), columns_ms)
+    (columns, samples)
 }
 
 #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]

@@ -9,7 +9,7 @@ use flock_core::{
 };
 use flock_field::F128;
 use flock_prover::r1cs_hashes::sha2::build_sparse_block_r1cs;
-use mikros::packed_sources::{Claim, Layout};
+use mikros::pcs::pack::packed_sources::{Claim, Layout};
 use rayon::prelude::*;
 use serde_json::json;
 use std::{

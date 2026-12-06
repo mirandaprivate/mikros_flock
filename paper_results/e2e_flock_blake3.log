@@ -1,0 +1,15 @@
+BLAKE3 end-to-end | 256 instances | 1 thread(s)
+Mikros additive FRI over F2^128 and FLOCK native Ligerito Fast.
+
+System                Prover (ms)   Verifier (ms)   Proof (KiB)     RAM (MiB)   Samples
+--------------------------------------------------------------------------------------
+Mikros                     26.229          16.139       168.469        506.06        10
+FLOCK skip-7              123.999          37.958       279.862        635.24        10
+
+FLOCK/Mikros prover time: 4.728x
+prover. Online conversion, commitment, reductions, grinding and PCS openings. Offline setup and prepared-input clone excluded.
+ram. Maximum GNU time peak of measurement processes, including setup through verification.
+sampling. 10 timed proofs after 1 warmups in each of 1 process(es) per system
+verifier. Complete verification, including matrix, public I/O and PCS checks.
+Rejected mutations: 150
+Worker CPU affinity: 24

@@ -894,20 +894,6 @@ pub(crate) fn prove_weighted_pair_bounded<C: Challenger>(
     prove_weighted(a, b, point, claims, c, p, false, true, scratch)
 }
 
-#[cfg(test)]
-pub(crate) fn prove_weighted_single<C: Challenger>(
-    a: &[F128],
-    b: &[F128],
-    point: &[F128],
-    claim: F128,
-    c: &mut C,
-    p: &mut Timings,
-) -> (LayerProof, Vec<F128>, F128) {
-    let ([proof], next_point, [value]) =
-        prove_weighted([a], [b], point, [claim], c, p, true, true, None);
-    (proof, next_point, value)
-}
-
 fn recovery_inverses(point: &[F128], enabled: bool) -> Vec<F128> {
     const MIN_ROUND_LOG: usize = 8;
     if !enabled || point.len() < MIN_ROUND_LOG {

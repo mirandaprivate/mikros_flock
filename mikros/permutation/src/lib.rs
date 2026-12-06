@@ -7,6 +7,7 @@ pub mod bits;
 pub mod claims;
 mod fast_sumcheck;
 pub mod field;
+#[path = "../../src/lookup/indexed.rs"]
 pub mod indexed_lookup;
 mod kernels;
 pub mod packed;

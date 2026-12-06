@@ -50,7 +50,7 @@ jobs:
           echo "/usr/local/cuda/bin" >> "$GITHUB_PATH"
 
       - name: Build all CUDA test binaries
-        run: make -C cuda-ghash -j"$(nproc)" build-tests
+        run: make -C flock/cuda-ghash -j"$(nproc)" build-tests
 
   test:
     name: Run CUDA tests (Blackwell GPU)
@@ -68,14 +68,14 @@ jobs:
         run: nvidia-smi && nvcc --version && cargo --version
 
       - name: Build CUDA test binaries
-        run: make -C cuda-ghash -j"$(nproc)" build-tests
+        run: make -C flock/cuda-ghash -j"$(nproc)" build-tests
 
       - name: Run vector-validated CUDA tests
-        # Serial on purpose — see the run-tests note in cuda-ghash/Makefile.
+        # Serial on purpose — see the run-tests note in flock/cuda-ghash/Makefile.
         # -k: keep going past a failing target so one run reports every
         # failing test instead of only the first; the step still fails if
         # any target failed.
-        run: make -C cuda-ghash -k run-tests
+        run: make -C flock/cuda-ghash -k run-tests
 
       - name: GPU prove -> Rust verify roundtrips (m=22/32/33)
         # The name filter selects exactly the fixed-size roundtrips; the

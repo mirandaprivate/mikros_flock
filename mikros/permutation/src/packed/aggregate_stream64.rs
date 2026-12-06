@@ -190,14 +190,21 @@ pub(super) fn warmup_hadamard() {
     Coordinates::shared();
 }
 
-/// Weighted products at nodes 0 and 1, followed by the constant quotient.
-pub(super) fn hadamard(a: &[F128], b: &[F128], rows: &[[F128; 2]]) -> Option<[F128; 3]> {
+/// Weighted products at nodes 0 and 1 and their constant quotient. When
+/// OUTPUT is enabled, the last two entries are the weighted C columns.
+pub(super) fn hadamard<const OUTPUT: bool>(
+    a: &[F128],
+    b: &[F128],
+    c: &[F128],
+    rows: &[[F128; 2]],
+) -> Option<[F128; 5]> {
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
         target_feature = "vpclmulqdq"
     ))]
     if a.len() == b.len()
+        && (!OUTPUT || a.len() == c.len())
         && a.len().is_power_of_two()
         && a.len().ilog2() as usize == rows.len()
         && use_coordinates(a.len())
@@ -222,23 +229,32 @@ pub(super) fn hadamard(a: &[F128], b: &[F128], rows: &[[F128; 2]]) -> Option<[F1
                 let end = start + weights.len();
                 // SAFETY: The build enables the instructions, and the three
                 // equally sized slices contain complete groups of four words.
-                let (low, high) =
-                    unsafe { avx512::hadamard(&a[start..end], &b[start..end], &weights) };
+                let c = if OUTPUT { &c[start..end] } else { &[] };
+                let (low, high) = unsafe {
+                    avx512::hadamard::<OUTPUT>(&a[start..end], &b[start..end], c, &weights)
+                };
                 std::array::from_fn(|i| {
+                    if !OUTPUT && i >= 3 {
+                        return F128::ZERO;
+                    }
                     let evaluate = |j| {
-                        evaluate_linear(&tower.embed_product, low[i][j])
-                            + tower.x64 * evaluate_linear(&tower.embed_product, high[i][j])
+                        let value = evaluate_linear(&tower.embed_product, low[i][j]);
+                        if i < 3 {
+                            value + tower.x64 * evaluate_linear(&tower.embed_product, high[i][j])
+                        } else {
+                            value
+                        }
                     };
                     weight * (evaluate(0) + tower.alpha * evaluate(1))
                 })
             })
             .reduce(
-                || [F128::ZERO; 3],
+                || [F128::ZERO; 5],
                 |left, right| std::array::from_fn(|i| left[i] + right[i]),
             );
         return Some(sums);
     }
-    let _ = (a, b, rows);
+    let _ = (a, b, c, rows);
     None
 }
 
@@ -530,6 +546,7 @@ mod tests {
         for log_rows in [5, 8, 14] {
             let a: Vec<_> = (0..1 << log_rows).map(|_| rng.f128()).collect();
             let b: Vec<_> = (0..1 << log_rows).map(|_| rng.f128()).collect();
+            let c: Vec<_> = (0..1 << log_rows).map(|_| rng.f128()).collect();
             let mut rows: Vec<_> = (0..log_rows).map(|_| [rng.f128(), rng.f128()]).collect();
             rows[3][0] = rows[3][1];
             rows[4][1] = F128::ZERO;
@@ -537,7 +554,7 @@ mod tests {
                 a.iter()
                     .zip(&b)
                     .enumerate()
-                    .fold([F128::ZERO; 3], |mut sums, (row, (&a, &b))| {
+                    .fold([F128::ZERO; 5], |mut sums, (row, (&a, &b))| {
                         let weight = rows
                             .iter()
                             .enumerate()
@@ -547,11 +564,24 @@ mod tests {
                         sums[0] += weight * a0 * b0;
                         sums[1] += weight * a1 * b1;
                         sums[2] += weight * (a0 + a1) * (b0 + b1);
+                        sums[3] += weight * field.embed(c[row].lo.into());
+                        sums[4] += weight * field.embed(c[row].hi.into());
                         sums
                     });
             assert_eq!(
-                hadamard(&a, &b, &rows),
+                hadamard::<true>(&a, &b, &c, &rows),
                 use_coordinates(a.len()).then_some(expected)
+            );
+            let unweighted_output = [
+                expected[0],
+                expected[1],
+                expected[2],
+                F128::ZERO,
+                F128::ZERO,
+            ];
+            assert_eq!(
+                hadamard::<false>(&a, &b, &[], &rows),
+                use_coordinates(a.len()).then_some(unweighted_output)
             );
         }
     }

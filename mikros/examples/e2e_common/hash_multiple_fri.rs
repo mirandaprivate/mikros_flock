@@ -1,10 +1,11 @@
-//! Two groups of 128 native hash executions with a complete additive-FRI PCS.
+//! R1CS with packing across instances, based on Algorithm 6
+//! (`alg:multiple-instance-packing`). This experiment proves two groups of 128
+//! hash executions with additive FRI.
 //!
 //! The packed R1CS reductions and exact public-I/O cover are shared with the
-//! native-PCS experiment. Their arbitrary bit-linear functionals pass through
-//! Mikros's packed-opening frontend before the one canonical F128 MLE is opened.
-//! Public matrices are verifier-known CSC (or the same native circuit walker),
-//! C is the identity, and there is no additional PLONK permutation argument.
+//! native-PCS experiment. Algorithm 4 (`alg:packed-pcs`) reduces the resulting
+//! linear claims to one F128 MLE opening. The verifier evaluates the public
+//! matrices through CSC or the native circuit walker. C is the identity.
 
 #[path = "grinding.rs"]
 mod grinding;
@@ -84,7 +85,7 @@ pub struct Proof {
     pub boolean: column_boolean::Proof,
     pub nonces: Vec<u64>,
     pub pairing_nonce: u64,
-    pub opening: mikros::packed_opening::Proof,
+    pub opening: mikros::pcs::pack::packed_opening::Proof,
     pub opening_nonces: Vec<u64>,
     pub witness_pcs: Vec<u8>,
 }
@@ -159,7 +160,7 @@ pub fn prove(
     let t = Instant::now();
     let mut och = GrindingChallenger::prover(ch);
     let (opening, terminal) =
-        mikros::packed_opening::prove_with_direct(&[(&owned_z, &queries)], &mut och)?;
+        mikros::pcs::pack::packed_opening::prove_with_direct(&[(&owned_z, &queries)], &mut och)?;
     let opening_grinding_ms = och.grinding_ms();
     let (mut ch, opening_nonces) = och.finish()?;
     let packed_opening_ms = ms(t);
@@ -248,7 +249,7 @@ pub fn verify_with_timings(
     times.pairing_ms = ms(t);
     let t = Instant::now();
     let mut och = GrindingChallenger::verifier(ch, &proof.opening_nonces);
-    let terminal = mikros::packed_opening::verify(
+    let terminal = mikros::pcs::pack::packed_opening::verify(
         &[key.words().ilog2() as usize],
         &[&queries],
         &proof.opening,

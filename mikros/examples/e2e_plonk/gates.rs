@@ -9,7 +9,7 @@ use flock_core::{
     zerocheck::{self, ZerocheckProof},
 };
 use flock_field::F128;
-use mikros::{Kernel, weighted_hadamard as wh};
+use mikros::{Kernel, hadamard::weighted as wh};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -25,12 +25,12 @@ pub struct FlockProof {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MultipleProof {
-    pub gate: mikros::multiple_gate::Proof,
+    pub gate: mikros::circuit::multiple::gates::Proof,
     pub hadamard: wh::Proof,
 }
 
 fn multiple_claims(
-    c: &mikros::multiple_gate::Claims,
+    c: &mikros::circuit::multiple::gates::Claims,
     terminals: [TensorClaim; 2],
     log_z: usize,
     log_pub: usize,
@@ -92,14 +92,14 @@ pub fn multiple_prove<C: Challenger>(
         );
     }
     let t_sumcheck = trace.then(std::time::Instant::now);
-    let selector = mikros::multiple_gate::RepeatedSelectors {
+    let selector = mikros::circuit::multiple::gates::RepeatedSelectors {
         period_log: 1,
         packed: [vec![2], vec![2], vec![1], vec![3], vec![0]],
     };
     let beta = basis();
     let sum = beta.iter().fold(F128::ZERO, |a, &b| a + b);
     let (gate, claim, fold_buffers) = if let Some(product) = product.as_ref() {
-        mikros::multiple_gate::prove(
+        mikros::circuit::multiple::gates::prove(
             [&z[..n], &z[n..2 * n], product, &z[2 * n..3 * n]],
             &selector,
             c.log_gates,
@@ -108,7 +108,7 @@ pub fn multiple_prove<C: Challenger>(
         )
         .map(|(proof, claims)| (proof, claims, None))
     } else if reuse_fold_buffers {
-        mikros::multiple_gate::prove_virtual_product_with_fold_buffers(
+        mikros::circuit::multiple::gates::prove_virtual_product_with_fold_buffers(
             [&z[..n], &z[n..2 * n], &z[2 * n..3 * n]],
             &selector,
             c.log_gates,
@@ -117,7 +117,7 @@ pub fn multiple_prove<C: Challenger>(
         )
         .map(|(proof, claims, buffers)| (proof, claims, Some(buffers)))
     } else {
-        mikros::multiple_gate::prove_virtual_product(
+        mikros::circuit::multiple::gates::prove_virtual_product(
             [&z[..n], &z[n..2 * n], &z[2 * n..3 * n]],
             &selector,
             c.log_gates,
@@ -172,7 +172,7 @@ pub fn multiple_verify<C: Challenger>(
     }
     let beta = basis();
     let sum = beta.iter().fold(F128::ZERO, |a, &b| a + b);
-    let claim = mikros::multiple_gate::verify(&p.gate, c.log_gates, 1, sum, ch)
+    let claim = mikros::circuit::multiple::gates::verify(&p.gate, c.log_gates, 1, sum, ch)
         .map_err(|e| format!("multiple gate verify: {e:?}"))?;
     let q = TensorClaim {
         columns: beta,
@@ -593,14 +593,14 @@ mod tests {
             .collect();
         // q_M=0 on this row, so the gate relation alone cannot detect this.
         fake_product[1] += F128::ONE;
-        let selectors = mikros::multiple_gate::RepeatedSelectors {
+        let selectors = mikros::circuit::multiple::gates::RepeatedSelectors {
             period_log: 1,
             packed: [vec![2], vec![2], vec![1], vec![3], vec![0]],
         };
         let beta = basis();
         let sum = beta.iter().copied().fold(F128::ZERO, |a, b| a + b);
         let mut pc = FsChallenger::new(b"multiple-false-virtual-product");
-        let (proof, claim) = mikros::multiple_gate::prove(
+        let (proof, claim) = mikros::circuit::multiple::gates::prove(
             [&z[..n], &z[n..2 * n], &fake_product, &z[2 * n..3 * n]],
             &selectors,
             c.log_gates,
@@ -610,7 +610,7 @@ mod tests {
         .unwrap();
         let mut vc = FsChallenger::new(b"multiple-false-virtual-product");
         assert_eq!(
-            mikros::multiple_gate::verify(&proof, c.log_gates, 1, sum, &mut vc).unwrap(),
+            mikros::circuit::multiple::gates::verify(&proof, c.log_gates, 1, sum, &mut vc).unwrap(),
             claim
         );
         assert_eq!(pc.sample_f128(), vc.sample_f128());

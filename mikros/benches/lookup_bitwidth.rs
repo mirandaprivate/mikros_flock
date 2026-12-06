@@ -1,10 +1,8 @@
 //! Indexed lookup reduction on one fixed public address schedule, with and
 //! without bitwidth-aware packing. This benchmark does not instantiate a PCS.
 use flock_transcript::challenger::{Challenger, FsChallenger};
-use mikros_permutation::{
-    bits::PackedBits,
-    indexed_lookup::{PublicSchedule, Statement, Strategy, prove, verify_profiled},
-};
+use mikros::lookup::indexed::{PublicSchedule, Statement, Strategy, prove, verify_profiled};
+use mikros_permutation::bits::PackedBits;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{

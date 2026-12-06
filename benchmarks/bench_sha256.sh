@@ -9,7 +9,7 @@
 # - flock:     `cargo bench --bench sha2_proof` (N independent SHA-256
 #              compressions; prove_fast, incl. witness gen). Swept over HASH_LOG2S
 #              up to FLOCK_MAX_LOG2 (2^16; Ligerito thrashes at 2^18 on 24 GB).
-# - binius64:  `HASH=sha256 binius64/setup.sh` — N independent SHA-256
+# - binius64:  `HASH=sha256 baseline/binius/binius64/setup.sh` — N independent SHA-256
 #              compressions via the tracked sha256_compressions.rs example. Swept
 #              over HASH_LOG2S up to B64_MAX_LOG2 (2^14; its single-threaded
 #              circuit builder is impractically slow past that), so 2^16 is
@@ -262,7 +262,7 @@ run_b64() {
 	echo "############### binius64 — sha256 2^$h ($n) ###############"
 	log="$(mktemp)"
 	set +e
-	HASH=sha256 N_COMPRESSIONS="$n" RAYON_NUM_THREADS="$THREADS" bash "$BASE/binius64/setup.sh" 2>&1 | tee "$log"
+	HASH=sha256 N_COMPRESSIONS="$n" RAYON_NUM_THREADS="$THREADS" bash "$FLOCK_ROOT/baseline/binius/binius64/setup.sh" 2>&1 | tee "$log"
 	status="${PIPESTATUS[0]}"
 	set -e
 	if [[ "$status" -ne 0 ]]; then

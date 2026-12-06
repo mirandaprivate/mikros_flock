@@ -2,19 +2,16 @@
 members = [
     "mikros",
     "mikros/permutation",
-    "mikros/qafold",
-    "mikros/raafold",
-    "mikros/fri",
-    "mikros/whir",
-    "crates/flock-core",
-    "crates/flock-cuda-ffi",
-    "crates/flock-field",
-    "crates/flock-hash",
-    "crates/flock-merkle",
-    "crates/flock-multilinear",
-    "crates/flock-parallel",
-    "crates/flock-prover",
-    "crates/flock-transcript",
+    "mikros/pcs/fri",
+    "flock/crates/flock-core",
+    "flock/crates/flock-cuda-ffi",
+    "flock/crates/flock-field",
+    "flock/crates/flock-hash",
+    "flock/crates/flock-merkle",
+    "flock/crates/flock-multilinear",
+    "flock/crates/flock-parallel",
+    "flock/crates/flock-prover",
+    "flock/crates/flock-transcript",
 ]
 resolver = "2"
 
@@ -25,12 +22,12 @@ license = "MIT OR Apache-2.0"
 authors = ["Succinct Labs", "Benedikt Bunz", "William Wang"]
 
 [workspace.dependencies]
-flock-field = { path = "crates/flock-field" }
-flock-hash = { path = "crates/flock-hash" }
-flock-merkle = { path = "crates/flock-merkle" }
-flock-multilinear = { path = "crates/flock-multilinear" }
-flock-parallel = { path = "crates/flock-parallel" }
-flock-transcript = { path = "crates/flock-transcript" }
+flock-field = { path = "flock/crates/flock-field" }
+flock-hash = { path = "flock/crates/flock-hash" }
+flock-merkle = { path = "flock/crates/flock-merkle" }
+flock-multilinear = { path = "flock/crates/flock-multilinear" }
+flock-parallel = { path = "flock/crates/flock-parallel" }
+flock-transcript = { path = "flock/crates/flock-transcript" }
 rayon = "1.10"
 sha2 = { version = "0.10", features = ["asm"] }
 rand_core = "0.9"
