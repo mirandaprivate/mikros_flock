@@ -1,6 +1,15 @@
 //! Supplementary products use the AES field even when the source is sub-byte.
 //! Coefficient-major coset values expose independent samples to SIMD.
 
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
+
+// Complete recursion measurements at kappa 32/64/128 favor the 16-coefficient
+// NEON base case; larger degrees use Karatsuba and non-vector-aligned cosets
+// retain the scalar fallback.
+#[cfg(target_arch = "aarch64")]
+const ARM_CONVOLUTION_CUTOFF: Option<usize> = Some(16);
+
 /// Multiply the two monic polynomials separately at each coset point.
 /// The last point is omitted from the sample-major output. Scratch is
 /// coefficient-major, excludes the monic correction and may start dirty.
@@ -38,6 +47,13 @@ pub(super) fn convolve(
     table: &[[u8; 256]],
     scratch: &mut [u8],
 ) {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(cutoff) = ARM_CONVOLUTION_CUTOFF
+        && kappa != 0
+        && kappa.is_multiple_of(16)
+    {
+        return convolve_neon(left, right, kappa, scratch, cutoff);
+    }
     #[cfg(target_arch = "x86_64")]
     {
         if kappa.is_multiple_of(64)
@@ -87,8 +103,31 @@ pub(super) fn convolve(
             });
         }
     }
+    convolve_portable(left, right, kappa, table, scratch);
+}
+
+fn convolve_portable(
+    left: &[u8],
+    right: &[u8],
+    kappa: usize,
+    table: &[[u8; 256]],
+    scratch: &mut [u8],
+) {
     run(left, right, kappa, scratch, 4, &|a, b, kappa, out| {
         schoolbook(a, b, kappa, table, out);
+    });
+}
+
+#[cfg(target_arch = "aarch64")]
+fn convolve_neon(left: &[u8], right: &[u8], kappa: usize, scratch: &mut [u8], cutoff: usize) {
+    assert!(kappa != 0 && kappa.is_multiple_of(16));
+    assert_eq!(left.len(), right.len());
+    assert!(left.len().is_multiple_of(kappa));
+    assert_eq!(scratch.len(), 2 * left.len());
+    run(left, right, kappa, scratch, cutoff, &|a, b, kappa, out| {
+        // SAFETY: aarch64 guarantees NEON. The checks above and Karatsuba's
+        // coefficient-aligned splits preserve complete 16-byte sample vectors.
+        unsafe { aarch64::schoolbook(a, b, kappa, out) };
     });
 }
 
@@ -96,6 +135,39 @@ pub(super) fn leaf_constants(left: &[u8], right: &[u8], table: &[[u8; 256]], scr
     debug_assert_eq!(left.len(), right.len());
     debug_assert_eq!(scratch.len(), 2 * left.len());
     convolve(left, right, left.len(), table, scratch);
+}
+
+/// Monic products for the two short K4 layers. Keep the field products
+/// unreduced across the Karatsuba recombination and apply the linear monic
+/// corrections immediately before each store.
+#[cfg(target_arch = "aarch64")]
+pub(super) fn monic_k4_short(left: &[u8], right: &[u8], out: &mut [u8]) {
+    assert_eq!(left.len(), right.len());
+    assert_eq!(out.len(), 2 * left.len());
+    // SAFETY: each input has exactly 32 bytes per coefficient and each
+    // output writes twice that count. AArch64 includes PMULL8/NEON.
+    unsafe {
+        match left.len() {
+            64 => aarch64::monic_short::<2, 32>(left, right, out),
+            128 => aarch64::monic_short::<4, 32>(left, right, out),
+            _ => unreachable!("unsupported short K4 degree"),
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(super) fn monic_k2_short(left: &[u8], right: &[u8], out: &mut [u8]) {
+    assert_eq!(left.len(), right.len());
+    assert_eq!(out.len(), 2 * left.len());
+    // SAFETY: each input has exactly 64 bytes per coefficient and the
+    // destination has twice the input length. AArch64 includes NEON.
+    unsafe {
+        match left.len() {
+            128 => aarch64::monic_short::<2, 64>(left, right, out),
+            256 => aarch64::monic_short::<4, 64>(left, right, out),
+            _ => unreachable!("unsupported short K2 degree"),
+        }
+    }
 }
 
 fn schoolbook(left: &[u8], right: &[u8], kappa: usize, table: &[[u8; 256]], out: &mut [u8]) {

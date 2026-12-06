@@ -11,6 +11,9 @@ use flock_field::{F8, F128};
 
 use super::field::field;
 
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
+
 const KAPPA: usize = 128;
 const QUOTIENTS: usize = 127;
 const SAMPLES: usize = 255;
@@ -59,6 +62,14 @@ fn with_quotient_gfni_override<T>(value: bool, run: impl FnOnce() -> T) -> T {
 }
 
 impl Domain {
+    /// The ARM fused consumer uses the same public, compressed 128-point
+    /// continuation table as `eval_row_native`, without round-tripping its
+    /// intermediate vectors through an output buffer.
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn continuation_table_ptr(&self) -> *const u8 {
+        self.native_table.data_ptr()
+    }
+
     /// The same Flock continuation, retained in registers for fused consumers.
     ///
     /// # Safety
@@ -241,6 +252,10 @@ impl Domain {
     /// subtraction of the interpolated column polynomial is byte XOR.
     pub(crate) fn quotient(&self, samples: &[[u8; COORDINATES]]) -> Vec<F128> {
         assert_eq!(samples.len(), SAMPLES);
+        #[cfg(target_arch = "aarch64")]
+        if std::env::var_os("MIKROS_HADAMARD_NEON_QUOTIENT").is_none_or(|value| value == "1") {
+            return self.quotient_neon(samples);
+        }
         #[cfg(target_arch = "x86_64")]
         if quotient_gfni_requested() && std::is_x86_feature_detected!("gfni") {
             // SAFETY: x86_64 provides SSE2; GFNI is checked at runtime. The

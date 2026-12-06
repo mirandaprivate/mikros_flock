@@ -1,4 +1,4 @@
-//! Batched GFNI evaluation of an arbitrary binary-linear coefficient map.
+//! Batched native evaluation of an arbitrary binary-linear coefficient map.
 //! Challenge-dependent matrices are built inside `project`; source bytes keep
 //! their original physical order. No transformed witness is cached offline.
 
@@ -6,7 +6,37 @@ use flock_field::{F128, F256Unreduced};
 use rayon::prelude::*;
 use std::mem::MaybeUninit;
 
-use crate::{bits::transpose8, field::linear_tables};
+#[cfg(any(target_arch = "x86_64", test))]
+use crate::bits::transpose8;
+use crate::field::linear_tables;
+
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+pub(super) mod packed_columns;
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+pub(super) mod k8;
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+pub(super) use aarch64::{
+    contract_evaluated_k16_children, contract_evaluated_k32_children, mul_projected, multiply_extension_pairs,
+    project_cached_k64_children, project_k16_quartics_with_parents, project_k32_coefficients_with_next,
+    project_k32_monic_with_next, project_monic_parents, project_shifted_k64_parents,
+};
 
 #[cfg(target_arch = "x86_64")]
 pub(super) use native::transpose_16x16_byte_lanes;
@@ -87,8 +117,10 @@ pub(super) fn project_dense_portable(
 }
 
 // [output byte][input byte within a 16-byte block].
+#[cfg(any(target_arch = "x86_64", test))]
 type MatrixBlock = [[u64; 16]; 16];
 
+#[cfg(any(target_arch = "x86_64", test))]
 fn matrices(basis: &[F128]) -> Vec<MatrixBlock> {
     let mut maps = vec![[[0u64; 16]; 16]; basis.len() / 128];
     for (input, images) in basis.chunks_exact(8).enumerate() {
@@ -130,7 +162,11 @@ pub(super) fn available() -> bool {
             && std::is_x86_feature_detected!("avx512f")
             && std::is_x86_feature_detected!("avx512bw")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("neon")
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         false
     }
@@ -169,9 +205,12 @@ pub(super) fn project(
     {
         return false;
     }
-    let maps = matrices(basis);
-    let skip_zero = skip_zero_tiles(2 * a.len());
     #[cfg(target_arch = "x86_64")]
+    let maps = matrices(basis);
+    #[cfg(target_arch = "aarch64")]
+    let maps = aarch64::Map::new(basis);
+    let skip_zero = skip_zero_tiles(2 * a.len());
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     a.par_chunks_mut(1024)
         .zip(b.par_chunks_mut(1024))
         .enumerate()
@@ -186,7 +225,14 @@ pub(super) fn project(
             // SAFETY: available() checked all declared instructions. The input
             // slice covers exactly two rows per even/odd output pair, and each
             // chunk owns all its disjoint initialized output destinations.
-            unsafe { native::chunk(input, input_bytes, basis, &maps, constant, a, b) };
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                native::chunk(input, input_bytes, basis, &maps, constant, a, b)
+            };
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                maps.chunk::<false>(input, input_bytes, constant, a, b)
+            };
         });
     true
 }
@@ -212,10 +258,13 @@ pub(super) fn project_dense(
     {
         return false;
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         const CHUNK_ROWS: usize = 2048;
+        #[cfg(target_arch = "x86_64")]
         let maps = matrices(basis);
+        #[cfg(target_arch = "aarch64")]
+        let maps = aarch64::Map::new(basis);
         let skip_zero = skip_zero_tiles(out.len());
         let constant_parent = MaybeUninit::new(constant.square());
         let project_chunk = |block: usize, out: &mut [MaybeUninit<F128>]| {
@@ -228,7 +277,14 @@ pub(super) fn project_dense(
             // SAFETY: available() checked the required ISA. Each input row
             // maps to one output slot, and all parallel output chunks are
             // disjoint. chunk_dense initializes its full output, including tails.
-            unsafe { native::chunk_dense(input, input_bytes, basis, &maps, constant, out) };
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                native::chunk_dense(input, input_bytes, basis, &maps, constant, out)
+            };
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                maps.chunk::<true>(input, input_bytes, constant, out, &mut [])
+            };
             false
         };
         if let Some(parents) = parents {
@@ -268,7 +324,13 @@ pub fn project_bit_linear_pair(
     b_basis: &[F128; 128],
     accumulate: impl Fn(&[F128], &[F128]) -> [F256Unreduced; 2] + Sync,
 ) -> Option<((Vec<F128>, Vec<F128>), [F128; 2])> {
-    if a.len() != b.len() || !a.len().is_multiple_of(16) || !available() {
+    // This fused API still uses the x86 byte-plane GFNI implementation.
+    // An available ARM row projector must not imply support for plane maps.
+    if !cfg!(target_arch = "x86_64")
+        || a.len() != b.len()
+        || !a.len().is_multiple_of(16)
+        || !available()
+    {
         return None;
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -675,15 +737,35 @@ mod tests {
     fn check(bytes: &[u8], input_bytes: usize, basis: &[F128], constant: F128) {
         let rows = bytes.len() / input_bytes;
         assert_eq!(rows % 2, 0);
-        let mut a = vec![MaybeUninit::new(F128::ONE); rows / 2];
-        let mut b = vec![MaybeUninit::new(F128::ONE); rows / 2];
-        assert!(project(bytes, input_bytes, basis, constant, &mut a, &mut b));
+        let pairs = rows / 2;
+        let sentinel = F128::new(0x1234_abcd, 0x9876_5432);
+        let mut a = vec![MaybeUninit::new(sentinel); pairs + 2];
+        let mut b = vec![MaybeUninit::new(sentinel); pairs + 2];
+        assert!(project(
+            bytes,
+            input_bytes,
+            basis,
+            constant,
+            &mut a[1..pairs + 1],
+            &mut b[1..pairs + 1]
+        ));
+        // SAFETY: guards were initialized on creation; successful projection
+        // initializes all interior elements while retaining both sentinels.
         let actual_a = unsafe { crate::kernels::initialized_f128(a) };
         let actual_b = unsafe { crate::kernels::initialized_f128(b) };
+        assert_eq!(
+            (
+                actual_a[0],
+                actual_a[pairs + 1],
+                actual_b[0],
+                actual_b[pairs + 1]
+            ),
+            (sentinel, sentinel, sentinel, sentinel)
+        );
         let oracle = expected(bytes, input_bytes, basis, constant);
-        for i in 0..rows / 2 {
-            assert_eq!(actual_a[i], oracle[2 * i]);
-            assert_eq!(actual_b[i], oracle[2 * i + 1]);
+        for i in 0..pairs {
+            assert_eq!(actual_a[i + 1], oracle[2 * i]);
+            assert_eq!(actual_b[i + 1], oracle[2 * i + 1]);
         }
     }
 
@@ -723,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_dense_gfni_all_basis_bits_preserve_physical_row_order() {
+    fn packed_dense_native_all_basis_bits_preserve_physical_row_order() {
         if !available() {
             return;
         }
@@ -745,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_dense_gfni_random_zero_one_tails_and_parallel_boundaries() {
+    fn packed_dense_native_random_zero_one_tails_and_parallel_boundaries() {
         if !available() {
             return;
         }
@@ -953,6 +1035,64 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    ))]
+    #[test]
+    fn k64_cached_shifted_rows_match_scalar_parents_and_column_projection() {
+        let field = crate::field::FastField::for_width(64).unwrap();
+        for pairs in [0usize, 1, 7, 1025] {
+            let mut words: Vec<_> = (0..4 * pairs)
+                .map(|i| {
+                    let word = (i as u64 + 51).wrapping_mul(0xd6e8_feb8_6659_fd93);
+                    word ^ (word >> 29)
+                })
+                .collect();
+            if let Some(first) = words.first_mut() {
+                *first = 0;
+            }
+            let bytes: Vec<_> = words.iter().flat_map(|&word| word.to_le_bytes()).collect();
+            for z in [F128::ZERO, F128::new(0x7261, 0x9186)] {
+                let mut parents = vec![MaybeUninit::uninit(); 2 * pairs];
+                let mut next = vec![MaybeUninit::uninit(); pairs];
+                let [mut left, mut right] =
+                    std::array::from_fn(|_| vec![MaybeUninit::uninit(); 2 * pairs]);
+                project_shifted_k64_parents(
+                    &bytes,
+                    &field.embedding,
+                    z,
+                    &mut parents,
+                    Some(([&mut left, &mut right], &mut next)),
+                );
+                // SAFETY: The projection initializes all tree and leaf outputs.
+                let (parents, next, shifted) = unsafe {
+                    let init = crate::kernels::initialized_f128;
+                    (init(parents), init(next), [init(left), init(right)])
+                };
+                let expected: Vec<_> = words
+                    .iter()
+                    .map(|&word| field.base.embed(word as u128) + z)
+                    .collect();
+                for i in 0..pairs {
+                    let [a0, a1, b0, b1] = expected.as_chunks::<4>().0[i];
+                    assert_eq!(&shifted[0][2 * i..2 * i + 2], &[a0, a1]);
+                    assert_eq!(&shifted[1][2 * i..2 * i + 2], &[b0, b1]);
+                    assert_eq!(&parents[2 * i..2 * i + 2], &[a0 * b0, a1 * b1]);
+                    assert_eq!(next[i], (a0 * b0) * (a1 * b1));
+                }
+                for weight in [F128::ZERO, F128::ONE, F128::new(9, 23)] {
+                    let actual = project_cached_k64_children(shifted.clone(), weight);
+                    for (i, &[a0, a1, b0, b1]) in expected.as_chunks::<4>().0.iter().enumerate() {
+                        assert_eq!(actual[0][i], (F128::ONE + weight) * a0 + weight * a1);
+                        assert_eq!(actual[1][i], (F128::ONE + weight) * b0 + weight * b1);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn packed_projection_gfni_matrices_match_every_input_byte() {
         for input_bytes in [16, 32] {
@@ -980,7 +1120,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_projection_gfni_all_basis_bits_and_input_halves_match_scalar() {
+    fn packed_projection_native_all_basis_bits_and_input_halves_match_scalar() {
         if !available() {
             return;
         }
@@ -997,7 +1137,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_projection_gfni_random_zero_one_tails_and_parallel_boundaries() {
+    fn packed_projection_native_random_zero_one_tails_and_parallel_boundaries() {
         if !available() {
             return;
         }
@@ -1033,7 +1173,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_projection_gfni_wide_rows_match_scalar() {
+    fn packed_projection_native_wide_rows_match_scalar() {
         if !available() {
             return;
         }
@@ -1076,5 +1216,210 @@ mod tests {
         ));
         assert_eq!(unsafe { a[0].assume_init() }, F128::ONE);
         assert_eq!(unsafe { b[0].assume_init() }, F128::ONE);
+    }
+
+    #[test]
+    fn packed_projection_native_zero_tiles_preserve_constants_and_parents() {
+        if !available() {
+            return;
+        }
+        for threads in [1, 4] {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    // Cross the zero-skip threshold and both parallel chunk
+                    // sizes. Two nonzero rows force first/last tiles to project.
+                    let rows = (1 << 16) + 2050;
+                    for input_bytes in [16, 32] {
+                        let basis = basis(input_bytes, 137);
+                        let constant = F128::new(17, 37);
+                        let mut bytes = vec![0; rows * input_bytes];
+                        bytes[2047 * input_bytes + 1] = 173;
+                        bytes[(rows - 1) * input_bytes + input_bytes - 1] = 255;
+                        check(&bytes, input_bytes, &basis, constant);
+                        check_dense(&bytes, input_bytes, &basis, constant);
+                    }
+                });
+        }
+    }
+
+    #[test]
+    fn packed_dense_invalid_parent_shape_keeps_all_outputs_untouched() {
+        let sentinel = F128::new(0x4455, 0x6677);
+        let mut out = [MaybeUninit::new(sentinel); 4];
+        for parent_len in [1, 3] {
+            let mut parents = vec![MaybeUninit::new(sentinel); parent_len];
+            assert!(!project_dense(
+                &[0; 64],
+                16,
+                &[F128::ZERO; 128],
+                F128::ZERO,
+                &mut out,
+                Some(&mut parents),
+            ));
+            // SAFETY: all sentinels were initialized before failed dispatch.
+            assert!(
+                out.iter()
+                    .chain(&parents)
+                    .all(|v| unsafe { v.assume_init() } == sentinel)
+            );
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn packed_projection_neon_byte_and_nibble_candidates_cover_wide_tails_and_guards() {
+        if !available() {
+            return;
+        }
+        for input_bytes in [16, 32, 48, 64, 128, 256, 512, 1024] {
+            let basis = basis(input_bytes, 163);
+            let byte_map = aarch64::Projection::<false>::new(&basis);
+            let nibble_map = aarch64::Projection::<true>::new(&basis);
+            let constant = F128::new(19, 43);
+            let sentinel = F128::new(0x8899, 0xaabb);
+            for rows in [0, 1, 2, 3, 4, 5, 17, 18] {
+                let bytes: Vec<_> = (0..rows * input_bytes)
+                    .map(|i| {
+                        let x = (i as u64 + 97).wrapping_mul(0x94d049bb133111eb);
+                        (x ^ (x >> 29)) as u8
+                    })
+                    .collect();
+                let oracle = expected(&bytes, input_bytes, &basis, constant);
+                for nibbles in [false, true] {
+                    let mut out = vec![MaybeUninit::new(sentinel); rows + 2];
+                    // SAFETY: NEON is available; the shape exactly covers the
+                    // checked rows, while the two sentinel slots remain outside.
+                    unsafe {
+                        if nibbles {
+                            nibble_map.chunk::<true>(
+                                &bytes,
+                                input_bytes,
+                                constant,
+                                &mut out[1..rows + 1],
+                                &mut [],
+                            );
+                        } else {
+                            byte_map.chunk::<true>(
+                                &bytes,
+                                input_bytes,
+                                constant,
+                                &mut out[1..rows + 1],
+                                &mut [],
+                            );
+                        }
+                    }
+                    // SAFETY: all slots were initialized sentinels and the
+                    // interior was completely overwritten by either candidate.
+                    let out = unsafe { crate::kernels::initialized_f128(out) };
+                    assert_eq!((out[0], out[rows + 1]), (sentinel, sentinel));
+                    assert_eq!(&out[1..rows + 1], oracle);
+                }
+                if rows.is_multiple_of(2) {
+                    check(&bytes, input_bytes, &basis, constant);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore = "manual single-thread projection microbenchmark; includes map construction"]
+    fn projection_neon_microbenchmark() {
+        use std::{hint::black_box, time::Instant};
+        fn run<const BYTES: usize>() {
+            let rows = 1 << 16;
+            let basis = basis(BYTES, 179);
+            let constant = F128::new(23, 53);
+            let bytes: Vec<_> = (0..rows * BYTES)
+                .map(|i| {
+                    let x = (i as u64 + 113).wrapping_mul(0xd6e8feb86659fd93);
+                    (x ^ (x >> 37)) as u8
+                })
+                .collect();
+            let mut a = vec![MaybeUninit::new(F128::ZERO); rows / 2];
+            let mut b = a.clone();
+            let oracle = expected(&bytes, BYTES, &basis, constant);
+            let mut timings = [Vec::new(), Vec::new(), Vec::new()];
+            for sample in 0..7 {
+                // Alternate order so one candidate does not always run first.
+                for candidate in if sample % 2 == 0 {
+                    [0, 1, 2]
+                } else {
+                    [2, 1, 0]
+                } {
+                    let start = Instant::now();
+                    match candidate {
+                        0 => project_portable::<BYTES>(
+                            black_box(&bytes),
+                            black_box(&basis),
+                            constant,
+                            &mut a,
+                            &mut b,
+                        ),
+                        1 => {
+                            let map = aarch64::Projection::<false>::new(black_box(&basis));
+                            // SAFETY: this aarch64 test has NEON and complete even/odd buffers.
+                            unsafe {
+                                map.chunk::<false>(
+                                    black_box(&bytes),
+                                    BYTES,
+                                    constant,
+                                    &mut a,
+                                    &mut b,
+                                )
+                            };
+                        }
+                        _ => {
+                            let map = aarch64::Projection::<true>::new(black_box(&basis));
+                            // SAFETY: same checked shape as the byte-table candidate.
+                            unsafe {
+                                map.chunk::<false>(
+                                    black_box(&bytes),
+                                    BYTES,
+                                    constant,
+                                    &mut a,
+                                    &mut b,
+                                )
+                            };
+                        }
+                    }
+                    black_box((&a, &b));
+                    if sample >= 2 {
+                        timings[candidate].push(start.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    for (row, (&a, &b)) in a.iter().zip(&b).enumerate() {
+                        // SAFETY: every candidate initializes both outputs in full.
+                        assert_eq!(
+                            unsafe { [a.assume_init(), b.assume_init()] },
+                            [oracle[2 * row], oracle[2 * row + 1]]
+                        );
+                    }
+                }
+            }
+            let medians = timings.map(|mut values| {
+                values.sort_by(f64::total_cmp);
+                values[values.len() / 2]
+            });
+            eprintln!(
+                "projection bytes={BYTES} rows={rows} portable_ms={:.4} neon_byte_ms={:.4} neon_nibble_ms={:.4}",
+                medians[0], medians[1], medians[2]
+            );
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| {
+                run::<16>();
+                run::<32>();
+                run::<64>();
+                run::<128>();
+                run::<256>();
+                run::<512>();
+                run::<1024>();
+            });
     }
 }

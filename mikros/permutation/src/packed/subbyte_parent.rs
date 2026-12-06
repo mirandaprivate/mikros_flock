@@ -4,6 +4,9 @@ use rayon::prelude::*;
 use super::Polys;
 use crate::field::{FastField, carryless};
 
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
+
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
@@ -121,7 +124,13 @@ fn prepare_width<const W: usize, const B: usize>(
         target_feature = "gfni",
         target_feature = "vpclmulqdq"
     )) && (matches!(B, 1 | 4) || (B == 2 && W >= 8));
-    if (small_words || native) && kappa * B == 128 && active >= kappa {
+    let arm_k4 = cfg!(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))
+        && B == 4;
+    let arm_k2 = cfg!(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))
+        && B == 2
+        && W >= 8
+        && reductions[0] == 3;
+    if (small_words || native || arm_k4 || arm_k2) && kappa * B == 128 && active >= kappa {
         let child_row_bytes = kappa * W / 8;
         let parent_row_bytes = 2 * child_row_bytes;
         let full_rows = active / kappa;
@@ -215,6 +224,19 @@ fn packed_parent_row<const W: usize, const B: usize>(
     out: &mut [u8],
     reductions: &[u64; 3],
 ) {
+    #[cfg(target_arch = "aarch64")]
+    if B == 4 && W <= 8 {
+        return aarch64::packed_k4_parent_row::<W>(a, b, out, reductions);
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if B == 4 {
+        return aarch64::packed_k4_long_parent_row::<W>(a, b, out, reductions);
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if B == 2 && W >= 8 {
+        debug_assert_eq!(reductions[0], 3);
+        return aarch64::packed_k2_parent_row::<W>(a, b, out);
+    }
     for ((a, b), out) in a
         .as_chunks::<4>()
         .0

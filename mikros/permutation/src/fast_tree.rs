@@ -52,6 +52,10 @@ pub(crate) trait Tree {
     fn compact_layer(&self, _level: usize) -> Option<CompactLayer<'_>> {
         None
     }
+    /// Transfer an owned dense layer after all its evaluations have been used.
+    fn take_dense_layer(&mut self, _level: usize) -> Option<Vec<F128>> {
+        None
+    }
     fn release_layer(&mut self, _level: usize) {}
 }
 #[derive(Clone, Copy)]

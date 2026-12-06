@@ -11,6 +11,23 @@ use flock_field::F128;
 use rayon::prelude::*;
 
 #[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+pub(super) mod aarch64;
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+mod quotient_aarch64;
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+mod evaluated_upper;
+
+#[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
     target_feature = "avx512bw",
@@ -326,6 +343,51 @@ fn sample_dot<const DEGREE: usize, const CHANNELS: usize, const ROW_BYTES: usize
     dots.into_iter().map(|p| weights.compose_wide(p)).collect()
 }
 
+/// Accumulate the high Lagrange product coefficients directly in the weight
+/// tower. Each raw degree-62 product occupies one machine word. By linearity
+/// it need not be reduced or materialized before multiplying the low weights.
+fn quotient_dot<const DEGREE: usize, const CHANNELS: usize, const ROW_BYTES: usize>(
+    bytes: &[u8],
+    weights: &aggregate_tower::Weights,
+    modulus: u32,
+) -> Vec<F128> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    ))]
+    if DEGREE == 1 && bytes.len() >= 32 * 64 {
+        return quotient_aarch64::degree_one(bytes, weights, modulus);
+    }
+    debug_assert_eq!(ROW_BYTES, 8 * DEGREE * 4);
+    debug_assert_eq!(CHANNELS, 3 * (2 * DEGREE - 1));
+    let mut dots = [[0u128; 4]; CHANNELS];
+    for (row, input) in bytes.as_chunks::<ROW_BYTES>().0.iter().enumerate() {
+        let words = input.as_chunks::<4>().0;
+        let read = |side: usize, column: usize| {
+            let base = (4 * side + column) * DEGREE;
+            let lo = u32::from_le_bytes(words[base]);
+            let hi = if DEGREE == 2 {
+                u32::from_le_bytes(words[base + 1])
+            } else {
+                0
+            };
+            [lo, hi]
+        };
+        let [a, b] = [0, 1].map(|side| std::array::from_fn(|col| read(side, col)));
+        let products = high_terms::<DEGREE>(&a, &b, modulus);
+        let weights = weights.coordinates(row).map(u64::from);
+        for (channel, sums) in dots.chunks_exact_mut(2 * DEGREE - 1).enumerate() {
+            for (sum, product) in sums.iter_mut().zip(products.map(|row| row[channel])) {
+                for (sum, w) in sum.iter_mut().zip(weights) {
+                    *sum ^= carryless(product, w);
+                }
+            }
+        }
+    }
+    dots.into_iter().map(|p| weights.compose_wide(p)).collect()
+}
+
 /// Exactly the columns and samples obtained by materializing the next layer
 /// and all off-domain products, then calling `aggregate` on each. `parent`
 /// optionally reuses that already-prepared next layer, avoiding recomputation.
@@ -355,13 +417,139 @@ pub(super) fn columns_and_quotient(
     columns_and_products::<true>(prev, parent, domain, point, powers)
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[inline(never)]
+pub(super) fn leaf_messages_by_parity(
+    sides: [(&Polys, &Polys); 2],
+    domain: &Domain,
+    remaining: &[F128],
+    powers: &[F128],
+    rho: &[F128],
+    known: [[F128; 2]; 2],
+) -> [[(Vec<F128>, Vec<F128>); 2]; 2] {
+    // The two parities reuse one low equality table for both sides.
+    let eq = SplitEqGhash::with_n_hi(remaining, remaining.len().saturating_sub(11));
+    let weights = aggregate_tower::prepare_leaf_quotient(&eq.lo)
+        .expect("the K32 tower has full rank");
+    let column_weights = aggregate_tower::EvenOddWeights::new(
+        weights.quotient_coordinates().expect("conditional leaf dots require compact weights"),
+    );
+    let modulus = domain.base.reduction_constants32().0;
+    let inv = rho[3].inv();
+    let bytes_per_block = 64 * eq.lo.len();
+    std::array::from_fn(|side| {
+        let (prev, parent) = sides[side];
+        let known = known[side];
+        assert_eq!(prev.bytes.len(), eq.hi.len() * bytes_per_block);
+        assert_eq!(parent.bytes.len(), prev.bytes.len());
+        let mut columns = [[F128::ZERO; 6]; 2];
+        let mut quotients = [[F128::ZERO; 3]; 2];
+        for (block, &high) in eq.hi.iter().enumerate() {
+            if high.is_zero() {
+                continue;
+            }
+            let range = block * bytes_per_block..(block + 1) * bytes_per_block;
+            let c = aggregate_tower::block_first_three_columns_by_parity(
+                &parent.bytes[range.clone()],
+                &weights,
+                &column_weights,
+            );
+            let q = quotient_aarch64::degree_one_by_parity(&prev.bytes[range], &weights, modulus);
+            for parity in 0..2 {
+                for (total, term) in columns[parity].iter_mut().zip(c[parity]) {
+                    *total += term * high;
+                }
+                for (total, term) in quotients[parity].iter_mut().zip(q[parity]) {
+                    *total += term * high;
+                }
+            }
+        }
+        std::array::from_fn(|parity| {
+            let mut c = [F128::ZERO; 4];
+            for (value, [constant, linear]) in c[..3]
+                .iter_mut()
+                .zip(columns[parity].as_chunks::<2>().0)
+            {
+                *value = powers[2] + *constant + powers[1] * *linear;
+            }
+            c[3] = c[..3].iter().zip(rho)
+                .fold(known[parity], |sum, (&column, &weight)| sum + weight * column)
+                * inv;
+            (c.to_vec(), domain.quotient_from_high_terms(quotients[parity]))
+        })
+    })
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+#[inline(never)]
+pub(super) fn leaf_messages_from_evaluated_parents(
+    leaves: [&Polys; 2],
+    parents: [&[F128]; 2],
+    domain: &Domain,
+    remaining: &[F128],
+    rho: &[F128],
+    known: [[F128; 2]; 2],
+) -> [[(Vec<F128>, Vec<F128>); 2]; 2] {
+    let eq = SplitEqGhash::with_n_hi(remaining, remaining.len().saturating_sub(11));
+    let weights = aggregate_tower::prepare_leaf_quotient(&eq.lo)
+        .expect("the K32 tower has full rank");
+    let modulus = domain.base.reduction_constants32().0;
+    let inverse = (!rho[3].is_zero()).then(|| rho[3].inv());
+    let rows_per_block = eq.lo.len();
+    let fields_per_block = 8 * rows_per_block;
+    let bytes_per_block = 64 * rows_per_block;
+
+    std::array::from_fn(|side| {
+        assert_eq!(leaves[side].bytes.len(), eq.hi.len() * bytes_per_block);
+        assert_eq!(parents[side].len(), eq.hi.len() * fields_per_block);
+        let mut columns = [[F128::ZERO; 4]; 2];
+        let mut quotients = [[F128::ZERO; 3]; 2];
+        for (block, &high) in eq.hi.iter().enumerate() {
+            if high.is_zero() {
+                continue;
+            }
+            let child = &leaves[side].bytes[block * bytes_per_block..(block + 1) * bytes_per_block];
+            let parent = &parents[side][block * fields_per_block..(block + 1) * fields_per_block];
+            let q = quotient_aarch64::degree_one_by_parity(child, &weights, modulus);
+            let paired = inverse.map(|_| evaluated_upper::projected_leaf_columns_by_parity(parent, &eq.lo));
+            for parity in 0..2 {
+                if let Some(paired) = paired {
+                    for (total, term) in columns[parity].iter_mut().zip(paired[parity]) {
+                        *total += high * term;
+                    }
+                } else {
+                    let c = super::aggregate_kernel::projected_dot_window::<8, 4>(parent, &eq.lo, parity * 4);
+                    for (total, term) in columns[parity].iter_mut().zip(c) {
+                        *total += high * term;
+                    }
+                }
+                for (total, term) in quotients[parity].iter_mut().zip(q[parity]) {
+                    *total += high * term;
+                }
+            }
+        }
+        std::array::from_fn(|parity| {
+            let mut c = columns[parity];
+            if let Some(inverse) = inverse {
+                c[3] = c[..3].iter().zip(rho)
+                    .fold(known[side][parity], |sum, (&column, &weight)| sum + weight * column)
+                    * inverse;
+            }
+            (c.to_vec(), domain.quotient_from_high_terms(quotients[parity]))
+        })
+    })
+}
+
 /// Initialize the public K32 tower before an online Hadamard proof.
 pub(super) fn warmup_hadamard() {
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
+    #[cfg(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        ),
+        all(target_arch = "aarch64", target_feature = "aes")
     ))]
     let _ = aggregate_tower::prepare(&[]);
 }
@@ -374,11 +562,14 @@ pub(super) fn hadamard(
     rows: &[[F128; 2]],
     domain: &Domain,
 ) -> Option<(Vec<F128>, Vec<F128>)> {
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
+    #[cfg(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        ),
+        all(target_arch = "aarch64", target_feature = "aes")
     ))]
     {
         if a.len() < 64
@@ -412,12 +603,16 @@ pub(super) fn hadamard(
                     }
                     let start = (chunk * blocks + block) * low.len();
                     let end = start + low.len();
+                    #[cfg(target_arch = "x86_64")]
                     let products = avx512::hadamard_block(
                         &a[start..end],
                         &b[start..end],
                         &weights,
                         domain.base,
                     );
+                    #[cfg(target_arch = "aarch64")]
+                    let products =
+                        hadamard_block_pmull(&a[start..end], &b[start..end], &weights, domain.base);
                     for (sum, product) in sums.iter_mut().zip(products) {
                         *sum += product * scale;
                     }
@@ -439,6 +634,41 @@ pub(super) fn hadamard(
         let _ = (a, b, rows, domain);
         None
     }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+fn hadamard_block_pmull(
+    a: &[F128],
+    b: &[F128],
+    weights: &aggregate_tower::Weights,
+    field: &FastField,
+) -> [F128; 7] {
+    let coordinates = |value: F128| {
+        [
+            value.lo as u32,
+            (value.lo >> 32) as u32,
+            value.hi as u32,
+            (value.hi >> 32) as u32,
+        ]
+    };
+    let modulus = field.multiply_by_x(1 << 31) as u32;
+    let multiply = |a, b| carryless(u64::from(a), u64::from(b)) as u64;
+    let mut sums = [[0; 4]; 7];
+    for (row, (&a, &b)) in a.iter().zip(b).enumerate() {
+        let a = coordinates(a);
+        let b = coordinates(b);
+        let [p0, p1, p2, p3] = std::array::from_fn(|i| multiply(a[i], b[i]));
+        let [a, b] = [a, b].map(|row| lagrange_forms(row, modulus));
+        let [s, t, u, st, su] = std::array::from_fn(|i| multiply(a[i], b[i]));
+        let products = [p0, p1, p2, p3, su ^ s ^ u ^ t, st ^ s ^ t, s];
+        let weight = weights.coordinates(row);
+        for (sums, product) in sums.iter_mut().zip(products) {
+            for (sum, coordinate) in sums.iter_mut().zip(weight) {
+                *sum ^= carryless(product, u64::from(coordinate));
+            }
+        }
+    }
+    sums.map(|sum| weights.compose_wide(sum))
 }
 
 fn columns_and_products<const DIRECT: bool>(
@@ -475,7 +705,21 @@ fn columns_and_products<const DIRECT: bool>(
         assert_eq!(parent.bytes.len(), parent.count * parent.stride);
     }
 
-    let eq = SplitEqGhash::with_n_hi(point, point.len() / 2);
+    let high_bits = point.len() / 2;
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    ))]
+    let high_bits =
+        if DIRECT && parent.is_some() && rows >= 1 << 16 && rayon::current_num_threads() == 1 {
+            // Amortize the tower recomposition across larger low blocks.
+            let low_bits = if prev.degree == 1 { 11 } else { 10 };
+            high_bits.min(point.len().saturating_sub(low_bits))
+        } else {
+            high_bits
+        };
+    let eq = SplitEqGhash::with_n_hi(point, high_bits);
     assert_eq!(eq.lo.len() * eq.hi.len(), rows);
     let interpolation = (!DIRECT).then(|| Interpolation::new(domain));
     let simd_quotient = DIRECT
@@ -490,12 +734,30 @@ fn columns_and_products<const DIRECT: bool>(
     // Both parent and sample dots use the same low tensor. A tower split
     // of that tensor is independent of the coefficient tiles and is shared
     // by every high block.
-    let tower = (cfg!(all(
-        target_arch = "x86_64",
-        target_feature = "pclmulqdq",
-        not(target_feature = "vpclmulqdq")
+    let tower = (cfg!(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "pclmulqdq",
+            not(target_feature = "vpclmulqdq")
+        ),
+        all(target_arch = "aarch64", target_feature = "aes")
     )) && eq.lo.len() >= 32)
-        .then(|| aggregate_tower::prepare(&eq.lo))
+        .then(|| {
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "aes",
+                target_endian = "little"
+            ))]
+            if DIRECT
+                && prev.degree == 1
+                && parent.is_some()
+                && eq.lo.len() >= 64
+                && rayon::current_num_threads() == 1
+            {
+                return aggregate_tower::prepare_leaf_quotient(&eq.lo);
+            }
+            aggregate_tower::prepare(&eq.lo)
+        })
         .flatten();
     let parent_plan = parent
         .filter(|_| tower.is_none())
@@ -508,6 +770,10 @@ fn columns_and_products<const DIRECT: bool>(
             target_feature = "pclmulqdq",
             not(target_feature = "vpclmulqdq")
         ));
+    let fused_direct = DIRECT
+        && parent.is_some()
+        && tower.is_some()
+        && cfg!(all(target_arch = "aarch64", target_feature = "aes"));
     // A quotient row covers eight source values. Use the fused kernel from
     // 2^22 source values, leaving smaller instances on the tiled path.
     let fused_quotient_weights = (simd_quotient
@@ -527,7 +793,7 @@ fn columns_and_products<const DIRECT: bool>(
         .par_chunks(chunk_len)
         .enumerate()
         .map(|(chunk, hi_weights)| {
-            let mut scratch = (!fused_samples && fused_quotient_weights.is_none())
+            let mut scratch = (!fused_samples && !fused_direct && fused_quotient_weights.is_none())
                 .then(|| Scratch::new(eq.lo.len(), prev.degree, parent.is_none()));
             let mut sums = vec![F128::ZERO; parent_count + sample_count];
             for (offset, &hi) in hi_weights.iter().enumerate() {
@@ -604,13 +870,23 @@ fn columns_and_products<const DIRECT: bool>(
                     } else {
                         let stride = 8 * prev.stride;
                         let bytes = &prev.bytes[start * stride..(start + eq.lo.len()) * stride];
-                        match prev.degree {
-                            1 => sample_dot::<1, 3, 32>(
+                        match (DIRECT, prev.degree) {
+                            (true, 1) => quotient_dot::<1, 3, 32>(
+                                bytes,
+                                tower,
+                                domain.base.multiply_by_x(1 << 31) as u32,
+                            ),
+                            (true, 2) => quotient_dot::<2, 9, 64>(
+                                bytes,
+                                tower,
+                                domain.base.multiply_by_x(1 << 31) as u32,
+                            ),
+                            (false, 1) => sample_dot::<1, 3, 32>(
                                 bytes,
                                 interpolation.as_ref().unwrap(),
                                 tower,
                             ),
-                            2 => sample_dot::<2, 9, 64>(
+                            (false, 2) => sample_dot::<2, 9, 64>(
                                 bytes,
                                 interpolation.as_ref().unwrap(),
                                 tower,
@@ -618,10 +894,8 @@ fn columns_and_products<const DIRECT: bool>(
                             _ => unreachable!("unsupported K32 child degree"),
                         }
                     };
-                    (
-                        aggregate_tower::block(parent_bytes, parent_count, tower),
-                        samples,
-                    )
+                    let columns = aggregate_tower::block(parent_bytes, parent_count, tower);
+                    (columns, samples)
                 } else {
                     let scratch = scratch.as_ref().unwrap();
                     let columns = match &parent_plan {
@@ -724,6 +998,70 @@ mod tests {
         }
     }
 
+    #[cfg(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        ),
+        all(target_arch = "aarch64", target_feature = "aes")
+    ))]
+    #[test]
+    fn hadamard_k32_matches_direct_scalar_interpolation() {
+        let domain = crate::packed::domain(32).unwrap();
+        let field = domain.base;
+        let mut rng = Rng::new(0xbf96_34f8);
+        let a = rng.f128_vec(256);
+        let b = rng.f128_vec(256);
+        let mut rows = [[F128::ZERO; 2]; 8];
+        for pair in &mut rows {
+            *pair = [rng.f128(), rng.f128()];
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for sparse in [false, true] {
+            if sparse {
+                rows[0][0] = F128::ZERO;
+                rows[7][0] = rows[7][1];
+            }
+            let mut columns = [F128::ZERO; 4];
+            let mut samples = [F128::ZERO; 3];
+            for (i, (&a, &b)) in a.iter().zip(&b).enumerate() {
+                use crate::field::raw;
+                let digit = |word: F128, column| (raw(word) >> (32 * column)) & u32::MAX as u128;
+                let weight = rows
+                    .iter()
+                    .enumerate()
+                    .fold(F128::ONE, |weight, (bit, pair)| {
+                        weight * pair[(i >> bit) & 1]
+                    });
+                for (column, sum) in columns.iter_mut().enumerate() {
+                    *sum +=
+                        field.embed(field.multiply(digit(a, column), digit(b, column))) * weight;
+                }
+                for (sum, scales) in samples.iter_mut().zip(&domain.off_weights) {
+                    let interpolate = |word| {
+                        scales
+                            .iter()
+                            .enumerate()
+                            .fold(0, |value, (column, &scale)| {
+                                value ^ field.multiply(digit(word, column), scale)
+                            })
+                    };
+                    *sum += field.embed(field.multiply(interpolate(a), interpolate(b))) * weight;
+                }
+            }
+            let result = pool.install(|| hadamard(&a, &b, &rows, &domain)).unwrap();
+            assert_eq!(
+                result,
+                (columns.to_vec(), domain.quotient(&columns, &samples))
+            );
+        }
+    }
+
     fn children(log_rows: usize, degree: usize, kind: usize) -> Polys {
         let count = (1usize << log_rows) * 8;
         let mut rng = Rng::new(0x3264_0189 ^ log_rows as u64 ^ degree as u64);
@@ -784,6 +1122,42 @@ mod tests {
                             expected.0.clone(),
                             domain.quotient(&expected.0, &expected.1),
                         );
+                        #[cfg(all(
+                            target_arch = "aarch64",
+                            target_feature = "aes",
+                            target_endian = "little"
+                        ))]
+                        if degree == 2 {
+                            let evaluate = |node| {
+                                (0..parent.degree).fold(powers[parent.degree], |sum, i| {
+                                    sum + domain.base.base.embed(parent.coefficient(node, i))
+                                        * powers[i]
+                                })
+                            };
+                            let evaluated: Vec<_> = (0..parent.count).map(evaluate).collect();
+                            let column_challenge = match point_kind {
+                                1 => F128::ZERO,
+                                2 => F128::ONE,
+                                _ => rng.f128(),
+                            };
+                            let columns = &expected.0;
+                            let boundaries = std::array::from_fn(|i| {
+                                columns[i] + column_challenge * (columns[i] + columns[i + 2])
+                            });
+                            assert_eq!(
+                                aarch64::projected_columns_and_quotient(
+                                    &prev,
+                                    &evaluated,
+                                    &aarch64::ColumnRecovery::new(column_challenge),
+                                    boundaries,
+                                    &domain,
+                                    &point,
+                                    &powers,
+                                ),
+                                expected_quotient,
+                                "projected top layer: log_rows={log_rows},kind={kind},point_kind={point_kind}",
+                            );
+                        }
                         for retained in [None, Some(&parent)] {
                             assert_eq!(
                                 columns_and_samples(&prev, retained, &domain, &point, &powers),
@@ -883,6 +1257,31 @@ mod tests {
                         "degree={degree},threads={threads},retained={}",
                         retained.is_some(),
                     );
+                }
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_feature = "aes",
+                    target_endian = "little"
+                ))]
+                if threads == 1 && degree == 1 {
+                    let (rho, _) = domain.packing_and_vanishing(rng.f128());
+                    let expected = [F128::ZERO, F128::ONE].map(|parity| {
+                        let mut conditioned = point.clone();
+                        conditioned[0] = parity;
+                        let columns = aggregate(&parent, 4, domain.base, &conditioned, &powers);
+                        let samples = aggregate(&samples, 3, domain.field, &conditioned, &powers);
+                        let quotient = domain.quotient(&columns, &samples);
+                        (columns, quotient)
+                    });
+                    let known = expected.each_ref().map(|(columns, _)| {
+                        rho.iter().zip(columns).fold(F128::ZERO, |sum, (&weight, &column)| {
+                            sum + weight * column
+                        })
+                    });
+                    let actual = pool.install(|| leaf_messages_by_parity(
+                        [(&prev, &parent); 2], &domain, &point[1..], &powers, &rho, [known; 2],
+                    ));
+                    assert_eq!(actual, [expected.clone(), expected]);
                 }
             }
         }

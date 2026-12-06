@@ -3,6 +3,10 @@ use crate::{Digest, Error, MAX_LOG_ROWS};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[path = "bits/decode_aarch64.rs"]
+mod decode_aarch64;
+
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
@@ -267,6 +271,14 @@ pub(crate) fn decode_eight(bits: &PackedBits, group: usize) -> [u128; 8] {
 pub(crate) fn decode_subbyte_aligned_into(bits: &PackedBits, dest: &mut [u8], out_bits: usize) {
     assert!(bits.rows.is_multiple_of(8));
     assert_eq!(dest.len(), bits.rows / 8 * out_bits);
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if bits.rows >= 1024 && bits.rows.is_multiple_of(decode_aarch64::ROWS) {
+        match (bits.width, out_bits) {
+            (2, 2) => return decode_aarch64::decode_subbyte::<2>(bits, dest),
+            (3 | 4, 4) => return decode_aarch64::decode_subbyte::<4>(bits, dest),
+            _ => unreachable!("invalid subbyte leaf widths"),
+        }
+    }
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -363,6 +375,10 @@ fn decode_rows<const STRIDE: usize>(bits: &PackedBits, dest: &mut [u8]) {
     let full_rows = (bits.rows / 8) * 8;
     let (groups, tail) = dest.split_at_mut(full_rows * STRIDE);
     if full_rows == bits.rows {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if full_rows >= 1024 && full_rows.is_multiple_of(decode_aarch64::ROWS) {
+            return decode_aarch64::decode::<STRIDE>(bits, groups);
+        }
         let native_byte_rows = cfg!(all(
             target_arch = "x86_64",
             target_feature = "avx512f",
@@ -580,6 +596,8 @@ mod tests {
     #[test]
     fn row_major_decode_matches_source_values_and_zero_padding() {
         for out_bits in [8, 16, 32, 64] {
+            check_decode(1152, out_bits - 3, out_bits);
+            check_decode(4352, out_bits, out_bits);
             for width in [0, 1, 7, 8, out_bits / 2 + 1, out_bits - 1, out_bits] {
                 for rows in [0, 1, 7, 8, 9, 16, 31, 64, 65] {
                     check_decode(rows, width, out_bits);
@@ -593,5 +611,34 @@ mod tests {
         check_decode(1088, 64, 64);
         check_decode(4097, 61, 64);
         check_decode(4176, 61, 64);
+        #[cfg(target_arch = "aarch64")]
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| {
+                check_decode(4352, 13, 16);
+                check_decode(1 << 19, 29, 32);
+            });
+    }
+
+    #[test]
+    fn aligned_subbyte_decode_matches_packed_rows_across_tiles() {
+        for (width, out_bits) in [(2, 2), (3, 4), (4, 4)] {
+            for rows in [1024, 4352] {
+                let value =
+                    |i: usize| ((i * 293) ^ (i >> 2) ^ (i >> 7)) as u128 & ((1 << width) - 1);
+                let bits = PackedBits::from_fn_parallel(rows, width, value).unwrap();
+                let mut encoded = vec![0xa5; rows * out_bits / 8];
+                decode_subbyte_aligned_into(&bits, &mut encoded, out_bits);
+                for i in 0..rows {
+                    let offset = i * out_bits;
+                    assert_eq!(
+                        u128::from(encoded[offset / 8] >> (offset % 8) & ((1 << out_bits) - 1)),
+                        value(i)
+                    );
+                }
+            }
+        }
     }
 }

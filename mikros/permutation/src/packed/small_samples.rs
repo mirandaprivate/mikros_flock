@@ -78,6 +78,45 @@ pub(super) fn prepare(prev: &Polys, domain: &Domain, active: usize) -> Polys {
 
 pub(super) fn prepare_parents(prev: &Polys, domain: &Domain, active: usize, direct: bool) -> Polys {
     #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    ))]
+    if direct && prev.bits == 32 && domain.kappa == 4 && matches!(prev.degree, 1 | 2) && active >= 4
+    {
+        return super::aggregate_stream32::aarch64::prepare_parents(prev, domain.base, active);
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if direct
+        && prev.bits == 8
+        && domain.kappa == 16
+        && matches!(prev.degree, 1 | 2 | 4)
+        && active >= 16
+    {
+        return k8_convolution::prepare_parents(prev, domain.base, active);
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    ))]
+    if direct && prev.bits == 16 && prev.degree == 1 && domain.kappa == 8 && active >= 8 {
+        return k16_tower::prepare_leaves(prev, domain.base, active);
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    ))]
+    if direct
+        && prev.bits == 16
+        && matches!(prev.degree, 2 | 4)
+        && active >= 8
+        && prev.bytes.as_ptr().cast::<u16>().is_aligned()
+    {
+        return k16_tower::prepare_parents(prev, domain.base, active);
+    }
+    #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
         target_feature = "avx512bw",
@@ -130,6 +169,14 @@ pub(super) fn prepare_parents(prev: &Polys, domain: &Domain, active: usize, dire
     if direct && prev.bits == 64 && prev.degree == 1 && domain.kappa == 2 && active >= 4 {
         return parents64::prepare(prev, domain.base, active);
     }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    ))]
+    if direct && prev.bits == 64 && prev.degree == 1 && domain.kappa == 2 && active >= 2 {
+        return super::aggregate_stream64::aarch64::prepare_parents(prev, domain.base, active);
+    }
     match prev.bits {
         8 => {
             let products = byte_products(domain.base);
@@ -150,7 +197,7 @@ pub(super) fn prepare_parents(prev: &Polys, domain: &Domain, active: usize, dire
     }
 }
 
-fn write_parent64(a: &[u8], b: &[u8], out: &mut [u8], field: &FastField) {
+pub(super) fn write_parent64(a: &[u8], b: &[u8], out: &mut [u8], field: &FastField) {
     let a = u64::from_le_bytes(a.try_into().unwrap());
     let b = u64::from_le_bytes(b.try_into().unwrap());
     let p = field.multiply(a.into(), b.into()) as u64;
@@ -263,7 +310,7 @@ fn parent_rows(
 /// The image of one input byte at all supplementary points fits in one word
 /// for K8 and K16. Interpolation is binary-linear, so XORing those images
 /// evaluates every supplementary point together.
-struct CosetPlan {
+pub(super) struct CosetPlan {
     maps: Box<[[u128; 256]]>,
 }
 
@@ -297,9 +344,22 @@ impl CosetPlan {
         }
         Self { maps }
     }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    pub(super) fn pair(&self, a: u128, b: u128) -> [u128; 2] {
+        let a = a.to_le_bytes();
+        let b = b.to_le_bytes();
+        let mut values = [0; 2];
+        for (index, table) in self.maps.iter().enumerate() {
+            values[0] ^= table[a[index] as usize];
+            values[1] ^= table[b[index] as usize];
+        }
+        values
+    }
 }
 
-fn coset_plan<const BYTES: usize>(domain: &Domain) -> &'static CosetPlan {
+pub(super) fn coset_plan<const BYTES: usize>(domain: &Domain) -> &'static CosetPlan {
     static PLANS: [OnceLock<CosetPlan>; 2] = [const { OnceLock::new() }; 2];
     PLANS[BYTES - 1].get_or_init(|| CosetPlan::new(domain))
 }
@@ -505,7 +565,12 @@ pub(super) fn byte_products(field: &FastField) -> &'static [[u8; 256]] {
 /// Consume each tile of supplementary coefficients before moving to the next
 /// one. Fold the bit planes before weighting the base-field basis vectors or
 /// evaluating at the fingerprint, so neither depends on the number of rows.
-fn aggregate_streamed(prev: &Polys, domain: &Domain, point: &[F128], powers: &[F128]) -> Vec<F128> {
+pub(super) fn aggregate_streamed(
+    prev: &Polys,
+    domain: &Domain,
+    point: &[F128],
+    powers: &[F128],
+) -> Vec<F128> {
     match prev.bits {
         8 => {
             let products = byte_products(domain.field);
@@ -524,6 +589,78 @@ enum DeferredMethod {
     BitPlanes,
     ByteTower,
     EvaluateFirst,
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(in crate::packed) mod k8_convolution;
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+mod k8_tower64;
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+pub(super) fn fingerprint_k8(
+    children: &Polys,
+    domain: &Domain,
+    point: &[F128],
+    powers: &[F128],
+) -> Vec<F128> {
+    k8_tower64::fingerprint(children, domain, point, powers)
+}
+
+/// Keep the K8 coset products coefficient-major through accumulation. Each
+/// stripe contains exactly one NEON vector across the supplementary points.
+#[cfg(target_arch = "aarch64")]
+fn aggregate_byte_neon(
+    prev: &Polys,
+    domain: &Domain,
+    point: &[F128],
+    powers: &[F128],
+    retained: usize,
+) -> Vec<F128> {
+    const KAPPA: usize = 16;
+    debug_assert_eq!(domain.kappa, KAPPA);
+    let plan = coset_plan::<1>(domain);
+    let rows = prev.count / (2 * KAPPA);
+    let worker_bits = rayon::current_num_threads().next_power_of_two().ilog2() as usize;
+    let high_bits = worker_bits
+        .min(point.len().saturating_sub(6))
+        .max(point.len().saturating_sub(10));
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+    if rayon::current_num_threads() == 1
+        && point.len() >= 10
+        && prev.degree <= 2
+    {
+        // Two nibble maps for each of 64 weights occupy 32 KiB.
+        let eq = SplitEqGhash::with_n_hi(point, point.len() - 6);
+        return k8_tower64::mapped_samples(prev, domain, &eq, powers, plan);
+    }
+    let eq = SplitEqGhash::with_n_hi(point, high_bits);
+    debug_assert_eq!(rows, eq.lo.len() * eq.hi.len());
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    if eq.lo.len() >= 32 {
+        return k8_tower64::samples(prev, domain, &eq, powers, retained, plan);
+    }
+    let degree = 2 * prev.degree;
+    let coefficients = super::aggregate_samples::accumulate_factored(
+        &eq,
+        retained * KAPPA,
+        true,
+        || vec![0; retained * KAPPA],
+        |out, row| {
+            k8_convolution::products(prev, row, plan, out);
+            out
+        },
+    );
+    let mut samples = vec![powers[degree]; KAPPA - 1];
+    for (stripe, &power) in coefficients.chunks_exact(KAPPA).zip(powers) {
+        for (sample, &coefficient) in samples.iter_mut().zip(stripe) {
+            *sample += coefficient * power;
+        }
+    }
+    samples
 }
 
 fn deferred_method(bits: usize) -> DeferredMethod {
@@ -731,8 +868,12 @@ fn aggregate_coset_tiles<const BYTES: usize>(
 pub(super) fn compact_samples_enabled(prev: &Polys) -> bool {
     matches!(prev.bits, 8 | 16)
         && prev.count * prev.degree >= 4096
-        && cfg!(all(target_arch = "x86_64", target_feature = "avx2"))
+        && (cfg!(all(target_arch = "x86_64", target_feature = "avx2"))
+            || cfg!(target_arch = "aarch64"))
 }
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+pub(super) mod k16_tower;
 
 pub(super) fn columns_and_samples(
     prev: &Polys,
@@ -742,6 +883,157 @@ pub(super) fn columns_and_samples(
     powers: &[F128],
 ) -> (Vec<F128>, Vec<F128>) {
     columns_and_samples_impl::<false>(prev, parent, domain, point, powers).0
+}
+
+/// The extension tree already evaluated the top parents at the fingerprint.
+/// Row aggregation commutes with this evaluation, and the supplementary
+/// samples only require the children.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+pub(super) fn projected_columns_and_samples(
+    children: [&Polys; 2],
+    evaluated: [&[F128]; 2],
+    domain: &Domain,
+    point: &[F128],
+    powers: &[F128],
+    (q, claims): (&[F128], [[F128; 2]; 2]),
+    tables: Option<&[[F128; 256]]>,
+) -> [(Vec<F128>, Vec<F128>); 2] {
+    const COLUMNS: usize = 8;
+    debug_assert_eq!(domain.kappa, COLUMNS);
+    let eq = SplitEqGhash::with_n_hi(point, point.len().saturating_sub(10));
+    let weights: [F128; 4] = flock_core::zerocheck::univariate_skip::build_eq(q)
+        .try_into()
+        .unwrap();
+    let recover = (!weights[3].is_zero()).then(|| weights[3].inv());
+    std::array::from_fn(|side| {
+        let prev = children[side];
+        debug_assert_eq!((prev.bits, prev.degree), (16, 4));
+        debug_assert_eq!(evaluated[side].len(), COLUMNS << point.len());
+        let table = evaluated[side];
+        let columns = if let Some(inverse) = recover {
+            let visible = projected_k16_dot::<6>(table, &eq);
+            let tail: [F128; 2] = std::array::from_fn(|parity| {
+                let known = weights[..3]
+                    .iter()
+                    .enumerate()
+                    .fold(claims[side][parity], |sum, (i, &w)| {
+                        sum + w * visible[2 * i + parity]
+                    });
+                known * inverse
+            });
+            visible.into_iter().chain(tail).collect()
+        } else {
+            projected_k16_dot::<COLUMNS>(table, &eq).to_vec()
+        };
+        (
+            columns,
+            k16_tower::fingerprint_with_eq(prev, domain, &eq, powers, tables),
+        )
+    })
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+fn projected_k16_dot<const COUNT: usize>(table: &[F128], eq: &SplitEqGhash) -> [F128; COUNT] {
+    table
+        .par_chunks_exact(8 * eq.lo.len())
+        .zip_eq(&eq.hi)
+        .filter(|(_, high)| !high.is_zero())
+        .map(|(block, &high)| {
+            super::aggregate_kernel::projected_dot_window::<8, COUNT>(block, &eq.lo, 0)
+                .map(|value| value * high)
+        })
+        .reduce(
+            || [F128::ZERO; COUNT],
+            |a, b| std::array::from_fn(|i| a[i] + b[i]),
+        )
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+pub(super) fn k16_columns_and_quotient_with_claim(
+    prev: &Polys,
+    parent: &Polys,
+    domain: &Domain,
+    point: &[F128],
+    powers: &[F128],
+    rho: &[F128],
+    inverse: F128,
+    claim: F128,
+) -> (Vec<F128>, Vec<F128>) {
+    let recover = |columns: &[F128]| {
+        columns[..7]
+            .iter()
+            .zip(rho)
+            .fold(claim, |sum, (&column, &weight)| sum + column * weight)
+            * inverse
+    };
+    if prev.degree == 1 {
+        let (mut columns, mut top, mut samples) = if point.len() >= 14 {
+            k16_tower::joint_leaf(prev, parent, domain, point, powers)
+        } else {
+            let mut top = [F256Unreduced::ZERO; 8];
+            let columns = aggregate_small::k16_leaf_columns_short(
+                parent, domain.base, point, powers, &mut top,
+            );
+            let samples = k16_tower::aggregate(prev, domain, point, powers).unwrap();
+            (columns, top.map(F256Unreduced::reduce), samples)
+        };
+
+        // The omitted linear coefficient at the last node changes the
+        // numerator by a multiple of that node's Lagrange polynomial. The
+        // change cancels between the grid and the off-grid samples.
+        domain.expand_extension_coset(&mut top);
+        for (sample, high) in samples.iter_mut().zip(top) {
+            *sample += powers[1] * high;
+        }
+        let quotient = domain.quotient(&columns, &samples);
+        columns[7] = recover(&columns);
+        (columns, quotient)
+    } else {
+        debug_assert_eq!(prev.degree, 2);
+        let mut columns =
+            aggregate_small::k16_quartic_columns_short(parent, domain.base, point, powers);
+        columns.push(recover(&columns));
+        let samples = k16_tower::fingerprint(prev, domain, point, powers);
+        let quotient = domain.quotient(&columns, &samples);
+        (columns, quotient)
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_endian = "little"))]
+pub(super) fn k16_evaluated_columns_and_quotient(
+    prev: &Polys,
+    evaluated: &[F128],
+    domain: &Domain,
+    point: &[F128],
+    powers: &[F128],
+    rho: &[F128],
+    inverse: F128,
+    claim: F128,
+    tables: &[[F128; 256]],
+) -> (Vec<F128>, Vec<F128>) {
+    let eq = SplitEqGhash::with_n_hi(point, point.len().saturating_sub(10));
+    let mut columns = projected_k16_dot::<7>(evaluated, &eq).to_vec();
+    let last = columns
+        .iter()
+        .zip(rho)
+        .fold(claim, |sum, (&c, &w)| sum + c * w)
+        * inverse;
+    columns.push(last);
+    let samples = k16_tower::fingerprint_with_eq(prev, domain, &eq, powers, Some(tables));
+    let quotient = domain.quotient(&columns, &samples);
+    (columns, quotient)
 }
 
 #[cfg(test)]
@@ -764,6 +1056,31 @@ fn columns_and_samples_impl<const PROFILE: bool>(
 ) -> ((Vec<F128>, Vec<F128>), f64) {
     let start = PROFILE.then(std::time::Instant::now);
     let degree = 2 * prev.degree;
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    ))]
+    if prev.bits == 8 && matches!(prev.degree, 4 | 8) && point.len() >= 9 {
+        let columns = aggregate_small::bit_planes(parent, domain.kappa, domain.base, point, powers);
+        let columns_ms = start.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1000.0);
+        return (
+            (
+                columns,
+                k8_tower64::fingerprint(prev, domain, point, powers),
+            ),
+            columns_ms,
+        );
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    if cfg!(target_endian = "little") && prev.bits == 16 && prev.degree >= 2 && point.len() >= 9 {
+        let columns = aggregate_small::bit_planes(parent, domain.kappa, domain.base, point, powers);
+        let columns_ms = start.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1000.0);
+        return (
+            (columns, k16_tower::fingerprint(prev, domain, point, powers)),
+            columns_ms,
+        );
+    }
     let mut top = vec![F256Unreduced::ZERO; domain.kappa];
     let columns = aggregate_small::bit_planes_with_top(
         parent,
@@ -781,10 +1098,25 @@ fn columns_and_samples_impl<const PROFILE: bool>(
     domain.expand_extension_coset(&mut top);
     let columns_ms = start.map_or(0.0, |start| start.elapsed().as_secs_f64() * 1000.0);
     let fallback = || match prev.bits {
-        8 => aggregate_byte_tower(prev, domain, point, powers, retained),
-        16 => aggregate_coset_tiles::<2>(prev, domain, point, powers, retained, |a, b| {
-            domain.field.multiply16(a, b)
-        }),
+        8 => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                aggregate_byte_neon(prev, domain, point, powers, retained)
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                aggregate_byte_tower(prev, domain, point, powers, retained)
+            }
+        }
+        16 => {
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+            if let Some(samples) = k16_tower::aggregate(prev, domain, point, powers) {
+                return samples;
+            }
+            aggregate_coset_tiles::<2>(prev, domain, point, powers, retained, |a, b| {
+                domain.field.multiply16(a, b)
+            })
+        }
         _ => unreachable!("compact samples use K8 or K16 coefficients"),
     };
     #[cfg(target_arch = "x86_64")]
@@ -922,6 +1254,71 @@ fn aggregate_evaluations<const BYTES: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn arm_low_degree_samples_match_direct_interpolation_and_online_weights() {
+        for bits in [8, 16] {
+            let domain = Domain::new(FastField::for_width(bits).unwrap());
+            for rows in [1usize, 2, 8, 16, 512, 1024] {
+                let point: Vec<_> = (0..rows.ilog2())
+                    .map(|i| {
+                        if i == 0 {
+                            F128::ZERO
+                        } else {
+                            F128::new(19 * u64::from(i), 41)
+                        }
+                    })
+                    .collect();
+                let weights = build_eq(&point);
+                let z = F128::new(0x137, 0x91);
+                for degree in [1usize, 2] {
+                    let count = 2 * rows * domain.kappa;
+                    let prev = Polys::generate(count, degree, bits, |i, out| {
+                        for (j, value) in out.iter_mut().enumerate() {
+                            let seed = ((i * degree + j + 1) as u64).wrapping_mul(0xa234a6547353);
+                            *value = u128::from(seed ^ (seed >> 19)) & domain.base.base.mask();
+                        }
+                    });
+                    let mut powers = vec![F128::ONE];
+                    for i in 0..2 * degree {
+                        powers.push(powers[i] * z);
+                    }
+                    let mut expected = vec![powers[2 * degree]; domain.kappa - 1];
+                    for (row, &weight) in weights.iter().enumerate() {
+                        for (sum, lagrange) in expected.iter_mut().zip(&domain.off_weights) {
+                            let mut product = vec![0; 2 * degree];
+                            super::super::supplementary_product(
+                                &prev,
+                                &domain,
+                                row,
+                                lagrange,
+                                &mut product,
+                            );
+                            let value = product.iter().zip(&powers).fold(
+                                F128::ZERO,
+                                |sum, (&coefficient, &power)| {
+                                    sum + domain.field.embed(coefficient) * power
+                                },
+                            );
+                            *sum += value * weight;
+                        }
+                    }
+                    let actual = super::super::aggregate_samples::aggregate(
+                        &prev,
+                        &domain,
+                        &point,
+                        &powers,
+                        &super::super::aggregate_samples::FingerprintTables::default(),
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "bits={bits}, rows={rows}, degree={degree}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn byte_parent_layers_match_monic_products_with_padding() {

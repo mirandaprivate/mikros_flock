@@ -637,7 +637,10 @@ fn wide_certificate(
 ) -> (Vec<F128>, Vec<F128>) {
     hadamard_wide_certificate(a, b, domain.field.base.bits, rows).unwrap_or_else(|| {
         let evaluations = wide_aggregate(a, b, weights, domain);
-        (evaluations[..domain.kappa].to_vec(), domain.quotient(&evaluations))
+        (
+            evaluations[..domain.kappa].to_vec(),
+            domain.quotient(&evaluations),
+        )
     })
 }
 

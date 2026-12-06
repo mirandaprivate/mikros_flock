@@ -3,6 +3,73 @@ use super::Polys;
 use crate::field::FastField;
 use flock_field::{F128, F256Unreduced};
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+mod aarch64;
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+pub(super) use aarch64::KaratsubaDot;
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+pub(super) fn projected_dot<const COLUMNS: usize>(
+    values: &[F128],
+    weights: &[F128],
+) -> [F128; COLUMNS] {
+    projected_dot_window::<COLUMNS, COLUMNS>(values, weights, 0)
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+pub(super) fn projected_dot_window<const COLUMNS: usize, const COUNT: usize>(
+    values: &[F128],
+    weights: &[F128],
+    start: usize,
+) -> [F128; COUNT] {
+    use flock_field::gf2_128::aarch64::{WideNeon, wide_mul_unreduced_q};
+    use std::arch::aarch64::{veorq_u64, vextq_u64, vld1q_u64};
+
+    let (rows, tail) = values.as_chunks::<COLUMNS>();
+    debug_assert!(tail.is_empty() && rows.len() == weights.len());
+    assert!(start <= COLUMNS && COUNT <= COLUMNS - start);
+    // SAFETY: each GHASH source value consists of two initialized u64s.
+    unsafe {
+        if COUNT == 2 || COLUMNS == 8 {
+            let mut sums = [KaratsubaDot::zero(); COUNT];
+            for (row, weight) in rows.iter().zip(weights) {
+                let weight = vld1q_u64((weight as *const F128).cast());
+                let cross = veorq_u64(weight, vextq_u64::<1>(weight, weight));
+                for (sum, value) in sums.iter_mut().zip(&row[start..][..COUNT]) {
+                    let value = vld1q_u64((value as *const F128).cast());
+                    sum.add(value, weight, cross);
+                }
+            }
+            return sums.map(KaratsubaDot::reduce);
+        }
+        let mut sums = [WideNeon::zero(); COUNT];
+        for (row, weight) in rows.iter().zip(weights) {
+            let weight = vld1q_u64((weight as *const F128).cast());
+            for (sum, value) in sums.iter_mut().zip(&row[start..][..COUNT]) {
+                let value = vld1q_u64((value as *const F128).cast());
+                sum.xor_assign(wide_mul_unreduced_q(value, weight));
+            }
+        }
+        sums.map(|sum| sum.to_unreduced().reduce())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Kernel {
     Baseline,

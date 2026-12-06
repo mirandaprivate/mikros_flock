@@ -214,7 +214,14 @@ fn prove_impl<C: Challenger, const PROFILE: bool>(
     let evaluations = if coefficients {
         univariate::coefficient::aggregate_with_kernel(a, b, l, kernel)
     } else {
-        univariate::aggregate(a, b, l, kernel)
+        #[cfg(target_arch = "aarch64")]
+        {
+            univariate::aggregate_tensor(a, b, &factors(&row_point), l, kernel)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            univariate::aggregate(a, b, l, kernel)
+        }
     };
     let small_field_aggregate_ms = checkpoint::<PROFILE>(&mut last);
     let column_claims = evaluations[..KAPPA]
@@ -423,7 +430,12 @@ pub fn prove_batch_shared_rows<C: Challenger>(
     let group_tiles = tuning.group_tiles && !kernel.is_coefficient();
     let wide_pack = tuning.wide_pack || kernel == Kernel::RegisterPacked;
     let mut grouped_evaluations = if group_tiles {
-        Some(univariate::aggregate_groups(a, b, &l, kernel, tuning.tile_rows))
+        #[cfg(target_arch = "aarch64")]
+        let values =
+            univariate::aggregate_groups_tensor(a, b, &factors(&row), &l, kernel, tuning.tile_rows);
+        #[cfg(not(target_arch = "aarch64"))]
+        let values = univariate::aggregate_groups(a, b, &l, kernel, tuning.tile_rows);
+        Some(values)
     } else {
         None
     };
@@ -434,7 +446,14 @@ pub fn prove_batch_shared_rows<C: Challenger>(
         } else if kernel.is_coefficient() {
             univariate::coefficient::aggregate_with_kernel(a[i], b[i], &l, kernel)
         } else {
-            univariate::aggregate(a[i], b[i], &l, kernel)
+            #[cfg(target_arch = "aarch64")]
+            {
+                univariate::aggregate_tensor(a[i], b[i], &factors(&row), &l, kernel)
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                univariate::aggregate(a[i], b[i], &l, kernel)
+            }
         };
         let projected_c = crate::lookup::project_rows_native(c[i], &weights(&columns[i]), &l);
         let column_claims = evaluations[..KAPPA]

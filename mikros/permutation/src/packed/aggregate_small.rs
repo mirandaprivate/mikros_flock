@@ -8,6 +8,13 @@ use flock_core::{
 use flock_field::{F128, F256Unreduced};
 use rayon::prelude::*;
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+mod aarch64;
+
 pub(super) fn direct(
     polys: &Polys,
     columns: usize,
@@ -64,6 +71,25 @@ pub(super) fn bit_planes_with_top(
     powers: &[F128],
     mut top: Option<&mut [F256Unreduced]>,
 ) -> Vec<F128> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    ))]
+    if polys.bits == 16 && field.base.bits == 16 && columns == 8 && point.len() >= 9 {
+        if polys.degree == 4 && top.is_none() {
+            return aarch64::evaluate_k16_columns::<8>(polys, field, point, powers);
+        }
+        return aarch64::columns::<2, false>(polys, field, point, powers, top);
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    ))]
+    if polys.bits == 8 && field.base.bits == 8 && columns == 16 && point.len() >= 9 {
+        return aarch64::columns::<1, false>(polys, field, point, powers, top);
+    }
     let row_bytes = columns * polys.stride;
     let poly_bits = polys.degree * polys.bits;
     let scaled_basis: Vec<_> = powers[..polys.degree]
@@ -92,6 +118,38 @@ pub(super) fn bit_planes_with_top(
     sums.into_iter()
         .map(|sum| powers[polys.degree] + sum.reduce())
         .collect()
+}
+
+/// Fold the terminal leaf parent without the last linear coefficient.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+pub(super) fn k16_leaf_columns_short(
+    polys: &Polys,
+    field: &FastField,
+    point: &[F128],
+    powers: &[F128],
+    top: &mut [F256Unreduced; 8],
+) -> Vec<F128> {
+    debug_assert_eq!((polys.bits, polys.degree), (16, 2));
+    aarch64::columns::<2, true>(polys, field, point, powers, Some(top))
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+pub(super) fn k16_quartic_columns_short(
+    polys: &Polys,
+    field: &FastField,
+    point: &[F128],
+    powers: &[F128],
+) -> Vec<F128> {
+    debug_assert_eq!((polys.bits, polys.degree), (16, 4));
+    aarch64::evaluate_k16_columns::<7>(polys, field, point, powers)
 }
 
 /// Consume the row-major parent directly. Reuse each subset table across
@@ -197,16 +255,38 @@ fn fold_bit_tiles(
         8
     };
     let eq = SplitEqGhash::with_n_hi(point, point.len().saturating_sub(low_bits));
-    if row_bytes.is_multiple_of(8)
-        && eq.lo.len() >= 32
-        && cfg!(all(target_arch = "x86_64", target_feature = "avx2"))
-        && !cfg!(all(
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512vbmi",
-            target_feature = "gfni"
-        ))
-    {
+    let strided_bytes = cfg!(any(
+        target_arch = "aarch64",
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx2",
+            not(all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vbmi",
+                target_feature = "gfni"
+            ))
+        )
+    ));
+    if row_bytes.is_multiple_of(8) && eq.lo.len() >= 32 && strided_bytes {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "aes",
+            target_endian = "little"
+        ))]
+        let weights = if matches!(polys.bits, 1 | 2 | 4)
+            && eq.lo.len() >= aarch64::MIN_SUBBYTE_ROWS
+            && rayon::current_num_threads() == 1
+        {
+            aarch64::fold_subbyte_rows(&polys.bytes, row_bytes, &eq)
+        } else {
+            fold_byte_rows(&polys.bytes, row_bytes, &eq)
+        };
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_feature = "aes",
+            target_endian = "little"
+        )))]
         let weights = fold_byte_rows(&polys.bytes, row_bytes, &eq);
         consume(0, &weights);
         return;
@@ -300,9 +380,57 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    ))]
+    #[test]
+    fn k16_column_fold_preserves_top_with_boolean_weights() {
+        let field = FastField::for_width(16).unwrap();
+        let point: Vec<_> = (0..11)
+            .map(|i| match i {
+                0 => F128::ZERO,
+                8 | 10 => F128::ONE,
+                _ => F128::new(i * 0x729, i * 0x9371),
+            })
+            .collect();
+        let z = F128::new(13, 0xa921);
+        let powers = [F128::ONE, z, z.square()];
+        let rows = 1 << point.len();
+        let cols = 8;
+        let polys = Polys::generate_prefix(rows * cols, rows * cols - 11, 2, 16, |node, out| {
+            let value = (node as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            out[0] = u128::from(value as u16);
+            out[1] = u128::from((value >> 39) as u16);
+        });
+        let mut top = [F256Unreduced::ZERO; 8];
+        let actual = bit_planes_with_top(&polys, cols, field, &point, &powers, Some(&mut top));
+        assert_eq!(actual, direct(&polys, cols, field, &point, &powers));
+        let weights = build_eq(&point);
+        for (column, actual) in top.into_iter().enumerate() {
+            let expected = weights
+                .iter()
+                .enumerate()
+                .fold(F128::ZERO, |sum, (row, &weight)| {
+                    sum + weight * field.embed(polys.coefficient(row * cols + column, 1))
+                });
+            assert_eq!(actual.reduce(), expected);
+        }
+    }
+
     #[test]
     fn subbyte_planes_match_coefficient_dots() {
-        let point: Vec<_> = (1..=7).map(|i| F128::new(i * 0x485, i * 0x275)).collect();
+        let point: Vec<_> = (1..=10)
+            .map(|i| match i {
+                9 => F128::ONE,
+                _ => F128::new(i * 0x485, i * 0x275),
+            })
+            .collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
         let weights = build_eq(&point);
         for bits in [1, 2, 4] {
             let field = FastField::for_width(bits).unwrap();
@@ -315,7 +443,7 @@ mod tests {
                         *value = (x ^ (x >> 35)) as u128 & field.base.mask();
                     }
                 });
-                let actual = subbyte_coefficients(&polys, columns, field, &point);
+                let actual = pool.install(|| subbyte_coefficients(&polys, columns, field, &point));
                 for (index, value) in actual.into_iter().enumerate() {
                     let column = index / degree;
                     let coefficient = index % degree;

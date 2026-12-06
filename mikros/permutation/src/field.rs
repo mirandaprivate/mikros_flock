@@ -251,7 +251,10 @@ impl FastField {
     #[inline]
     pub(crate) fn reduce_product32(&self, product: u64) -> u32 {
         assert_eq!(self.base.bits, 32);
-        if cfg!(all(target_arch = "x86_64", target_feature = "pclmulqdq")) {
+        if cfg!(any(
+            all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+            all(target_arch = "aarch64", target_feature = "aes")
+        )) {
             return self.reduce_product32_reciprocal(product);
         }
         let mut result = product as u32;
@@ -263,20 +266,30 @@ impl FastField {
         result
     }
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
+    #[cfg(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ),
+        all(target_arch = "aarch64", target_feature = "aes", target_endian = "little")
     ))]
     pub(crate) fn reduction_constants32(&self) -> (u32, u32) {
         debug_assert_eq!(self.base.bits, 32);
         (self.base.modulus as u32, self.reciprocal32)
     }
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
+    #[cfg(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ),
+        all(
+            target_arch = "aarch64",
+            target_feature = "aes",
+            target_endian = "little"
+        )
     ))]
     pub(crate) fn reduction_constants64(&self) -> (u64, u64) {
         debug_assert_eq!(self.base.bits, 64);
@@ -284,8 +297,11 @@ impl FastField {
     }
     #[inline]
     pub(crate) fn multiply16(&self, a: u16, b: u16) -> u16 {
+        self.reduce_product16(carryless(u64::from(a), u64::from(b)) as u32)
+    }
+    #[inline]
+    pub(crate) fn reduce_product16(&self, product: u32) -> u16 {
         debug_assert_eq!(self.base.bits, 16);
-        let product = carryless(u64::from(a), u64::from(b)) as u32;
         product as u16
             ^ self.reduction[0][((product >> 16) & 255) as usize] as u16
             ^ self.reduction[1][(product >> 24) as usize] as u16
@@ -299,10 +315,20 @@ impl FastField {
         let product = carryless(a as u64, b as u64);
         // The selection is compile-time, with no feature/environment lookup in
         // the hot loop. Other widths and portable builds retain the table path.
-        if bits == 32 && cfg!(all(target_arch = "x86_64", target_feature = "pclmulqdq")) {
+        if bits == 32
+            && cfg!(any(
+                all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+                all(target_arch = "aarch64", target_feature = "aes")
+            ))
+        {
             return u128::from(self.reduce_product32_reciprocal(product as u64));
         }
-        if bits == 64 && cfg!(all(target_arch = "x86_64", target_feature = "pclmulqdq")) {
+        if bits == 64
+            && cfg!(any(
+                all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+                all(target_arch = "aarch64", target_feature = "aes")
+            ))
+        {
             return u128::from(self.reduce_product64_reciprocal(product));
         }
         self.reduce_product_table(product)
@@ -407,16 +433,42 @@ pub(crate) fn carryless(a: u64, b: u64) -> u128 {
             ))
         }
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "pclmulqdq")))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     {
-        let mut b = b;
-        let mut out = 0;
-        while b != 0 {
-            out ^= (a as u128) << b.trailing_zeros();
-            b &= b - 1;
-        }
-        out
+        carryless_pmull(a, b)
     }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    )))]
+    {
+        carryless_software(a, b)
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+#[inline]
+fn carryless_pmull(a: u64, b: u64) -> u128 {
+    // SAFETY: the compile-time gate guarantees the ARM polynomial multiply
+    // extension. PMULL returns the full, unreduced 64-by-64 polynomial product.
+    unsafe { std::arch::aarch64::vmull_p64(a, b) }
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    ))
+))]
+#[inline]
+fn carryless_software(a: u64, mut b: u64) -> u128 {
+    let mut out = 0;
+    while b != 0 {
+        out ^= (a as u128) << b.trailing_zeros();
+        b &= b - 1;
+    }
+    out
 }
 
 pub(crate) struct PolynomialEvaluation {
@@ -473,6 +525,71 @@ mod tests {
         *state
     }
 
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    #[test]
+    fn pmull_matches_independent_polynomial_product() {
+        // Every basis pair includes the high half and the highest possible
+        // product bit; random dense values also exercise overlapping terms.
+        for i in 0..64 {
+            for j in 0..64 {
+                assert_eq!(carryless_pmull(1 << i, 1 << j), 1u128 << (i + j));
+            }
+        }
+        let mut state = 0x4d33_504d_554c_4c21;
+        for _ in 0..4096 {
+            let a = next(&mut state);
+            let b = next(&mut state);
+            assert_eq!(carryless_pmull(a, b), carryless_software(a, b));
+            assert_eq!(carryless_pmull(a, b), carryless(a, b));
+        }
+        for a in [0, 1, u64::MAX, 1 << 63] {
+            for b in [0, 1, u64::MAX, 1 << 63] {
+                assert_eq!(carryless_pmull(a, b), carryless_software(a, b));
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    #[test]
+    #[ignore = "isolated polynomial multiplication microbenchmark"]
+    fn pmull_intermediate_fields_microbench() {
+        use std::{hint::black_box, time::Instant};
+        let mut state = 0x4d33_504d_554c_4c21;
+        let inputs: Vec<_> = (0..8192)
+            .map(|_| (next(&mut state), next(&mut state)))
+            .collect();
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..10 {
+            for method in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                let start = Instant::now();
+                for _ in 0..16 {
+                    let mut sum = 0;
+                    for &(a, b) in black_box(&inputs) {
+                        sum ^= if method == 0 {
+                            carryless_software(black_box(a), black_box(b))
+                        } else {
+                            carryless_pmull(black_box(a), black_box(b))
+                        };
+                    }
+                    black_box(sum);
+                }
+                if round > 0 {
+                    samples[method].push(start.elapsed().as_secs_f64());
+                }
+            }
+        }
+        let med = |mut values: Vec<f64>| {
+            values.sort_by(f64::total_cmp);
+            values[values.len() / 2] * 1e9 / (8192.0 * 16.0)
+        };
+        let old = med(samples[0].clone());
+        let new = med(samples[1].clone());
+        eprintln!(
+            "carryless software={old:.3} ns/product pmull={new:.3} ns/product speedup={:.2}x",
+            old / new
+        );
+    }
+
     // Independent polynomial long division, also covering products with bit 127.
     fn remainder64(mut polynomial: u128, modulus: u64) -> u64 {
         let divisor = (1u128 << 64) | u128::from(modulus);
@@ -490,6 +607,132 @@ mod tests {
             polynomial ^= divisor << shift;
         }
         polynomial as u32
+    }
+
+    /// This does not select a production backend. Run alone in release mode
+    /// and inspect end-to-end measurements before changing the ARM gates.
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    #[test]
+    #[ignore = "manual ARM table/reciprocal reduction comparison; run without other benchmarks"]
+    fn arm_reciprocal_reduction_microbench() {
+        use std::{hint::black_box, time::Instant};
+
+        fn measure(
+            inputs: &[(u64, u64)],
+            repetitions: usize,
+            operation: impl Fn(u64, u64) -> u128,
+        ) -> (f64, u128) {
+            let start = Instant::now();
+            let mut result = 0;
+            for _ in 0..repetitions {
+                result = 0;
+                for &(a, b) in black_box(inputs) {
+                    result ^= operation(a, b);
+                }
+                black_box(result);
+            }
+            (start.elapsed().as_secs_f64(), result)
+        }
+
+        fn compare(
+            bits: usize,
+            label: &str,
+            inputs: &[(u64, u64)],
+            expected: &[u128],
+            table: impl Fn(u64, u64) -> u128,
+            reciprocal: impl Fn(u64, u64) -> u128,
+        ) {
+            // Check every result, rather than accepting an equal XOR checksum
+            // that could conceal two mistakes. Reference division and both
+            // paths are fully warmed before either timer starts.
+            assert_eq!(inputs.len(), expected.len());
+            for (&(a, b), &expected) in inputs.iter().zip(expected) {
+                assert_eq!(table(a, b), expected, "{label} table {a:x}/{b:x}");
+                assert_eq!(reciprocal(a, b), expected, "{label} reciprocal {a:x}/{b:x}");
+            }
+            let expected_sum = expected.iter().fold(0, |sum, &value| sum ^ value);
+            let repetitions = ((1 << 18) / inputs.len()).max(1);
+            let mut samples = [Vec::new(), Vec::new()];
+            for round in 0..11 {
+                for method in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                    let (seconds, checksum) = if method == 0 {
+                        measure(inputs, repetitions, &table)
+                    } else {
+                        measure(inputs, repetitions, &reciprocal)
+                    };
+                    assert_eq!(checksum, expected_sum, "{label} timed path {method}");
+                    if round >= 2 {
+                        samples[method].push(seconds * 1e9 / (inputs.len() * repetitions) as f64);
+                    }
+                }
+            }
+            let medians = samples.map(|mut values| {
+                values.sort_by(f64::total_cmp);
+                values[values.len() / 2]
+            });
+            eprintln!(
+                "ARM reciprocal bits={bits} operation={label} batch={} table_ns={:.3} reciprocal_ns={:.3} speedup={:.3}x checked_inputs={}",
+                inputs.len(),
+                medians[0],
+                medians[1],
+                medians[0] / medians[1],
+                expected.len()
+            );
+        }
+
+        let mut state = 0x5245_4349_5052_4f43;
+        for length in [16, 256, 4096, 16384] {
+            for bits in [32, 64] {
+                let field = FastField::for_width(bits).unwrap();
+                let mask = field.base.mask() as u64;
+                let inputs: Vec<_> = (0..length)
+                    .map(|_| (next(&mut state) & mask, next(&mut state) & mask))
+                    .collect();
+                let expected: Vec<_> = inputs
+                    .iter()
+                    .map(|&(a, b)| {
+                        let product = carryless(a, b);
+                        if bits == 32 {
+                            u128::from(remainder32(product as u64, field.base.modulus as u32))
+                        } else {
+                            u128::from(remainder64(product, field.base.modulus as u64))
+                        }
+                    })
+                    .collect();
+                compare(
+                    bits,
+                    "multiply",
+                    &inputs,
+                    &expected,
+                    |a, b| field.reduce_product_table(carryless(a, b)),
+                    |a, b| {
+                        let product = carryless(a, b);
+                        if bits == 32 {
+                            u128::from(field.reduce_product32_reciprocal(product as u64))
+                        } else {
+                            u128::from(field.reduce_product64_reciprocal(product))
+                        }
+                    },
+                );
+            }
+
+            let field = FastField::for_width(32).unwrap();
+            // Accumulated unreduced stream32 products may use bit 63, so this
+            // case samples arbitrary full u64s, not only ordinary 32x32 products.
+            let inputs: Vec<_> = (0..length).map(|_| (next(&mut state), 0)).collect();
+            let expected: Vec<_> = inputs
+                .iter()
+                .map(|&(product, _)| u128::from(remainder32(product, field.base.modulus as u32)))
+                .collect();
+            compare(
+                32,
+                "reduce_product32",
+                &inputs,
+                &expected,
+                |product, _| field.reduce_product_table(u128::from(product)),
+                |product, _| u128::from(field.reduce_product32_reciprocal(product)),
+            );
+        }
     }
 
     fn assert_k32_product(field: &FastField, a: u32, b: u32) {

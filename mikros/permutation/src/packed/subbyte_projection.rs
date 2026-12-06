@@ -79,6 +79,37 @@ pub(super) fn children<const N: usize>(
             basis.extend(column[..bits].iter().map(|&image| image * power));
         }
     }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_feature = "sha3",
+        target_endian = "little",
+    ))]
+    if degree == 1
+        && row_bytes == 16
+        && (1024..1 << 15).contains(&rows)
+        && rayon::current_num_threads() == 1
+    {
+        let tables = linear_tables(&basis);
+        return polys.map(|side| {
+            let mut a = crate::tree_pool::take_f128(POOL_SLOT, rows);
+            let mut b = crate::tree_pool::take_f128(POOL_SLOT, rows);
+            projection_kernel::packed_columns::project_byte_rows_16(
+                &side.bytes,
+                &tables,
+                constant,
+                &mut a,
+                &mut b,
+            );
+            // SAFETY: the projector writes both complete parity slices.
+            unsafe {
+                [
+                    crate::kernels::initialized_f128(a),
+                    crate::kernels::initialized_f128(b),
+                ]
+            }
+        });
+    }
     let use_native = rows >= 64 && first.bytes.len() >= 64 * 1024 && projection_kernel::available();
     if use_native || (rows >= 256 && matches!(row_bytes, 16 | 32)) {
         // Retain the existing native probe for the affine map. Only build the

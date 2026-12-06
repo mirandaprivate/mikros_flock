@@ -502,6 +502,29 @@ fn fold_and_message_native(
     sums.map(F256Unreduced::reduce)
 }
 
+#[cfg(target_arch = "aarch64")]
+fn fold_and_message_in_place(a: &mut [F128], b: &mut [F128], challenge: F128) -> [F128; 2] {
+    assert_eq!(a.len(), b.len());
+    assert!(a.len().is_multiple_of(4));
+    let mut sums = [F256Unreduced::ZERO; 2];
+    for output in (0..a.len() / 2).step_by(2) {
+        let input = 2 * output;
+        // Read the complete group before writing its first half. Later groups
+        // start past both destinations, so the forward traversal is alias-safe.
+        let a0 = a[input] + challenge * (a[input + 1] + a[input]);
+        let a1 = a[input + 2] + challenge * (a[input + 3] + a[input + 2]);
+        let b0 = b[input] + challenge * (b[input + 1] + b[input]);
+        let b1 = b[input + 2] + challenge * (b[input + 3] + b[input + 2]);
+        a[output] = a0;
+        a[output + 1] = a1;
+        b[output] = b0;
+        b[output + 1] = b1;
+        sums[0] ^= a0.mul_unreduced(b0);
+        sums[1] ^= (a0 + a1).mul_unreduced(b0 + b1);
+    }
+    sums.map(F256Unreduced::reduce)
+}
+
 /// Owned inputs with the native fused field kernels. Terminal evaluations
 /// still require authentication by the caller; the transcript matches [`prove`].
 pub fn prove_native_owned<C: Challenger>(
@@ -690,6 +713,13 @@ fn prove_native_continuation<C: Challenger>(
     assert_eq!(a.len(), b.len());
     assert!(a.len().is_power_of_two());
     let mut len = a.len();
+    #[cfg(target_arch = "aarch64")]
+    // Save buffers on large single-worker proofs. Small inputs benefit from
+    // independent read/write streams, and caller-supplied buffers stay reusable.
+    let in_place = len >= 1 << 15
+        && rayon::current_num_threads() == 1
+        && a_next.capacity() == 0
+        && b_next.capacity() == 0;
     if len > 1 {
         let mut message = initial_message.unwrap_or_else(|| round_message_native(a, b));
         loop {
@@ -703,6 +733,12 @@ fn prove_native_continuation<C: Challenger>(
                 break;
             }
             let half = len / 2;
+            #[cfg(target_arch = "aarch64")]
+            if in_place {
+                message = fold_and_message_in_place(&mut a[..len], &mut b[..len], challenge);
+                len = half;
+                continue;
+            }
             message = fold_and_message_native(&a[..len], &b[..len], a_next, b_next, challenge);
             std::mem::swap(a, a_next);
             std::mem::swap(b, b_next);
@@ -1163,6 +1199,42 @@ mod tests {
     use flock_field::{F128, test_rng::Rng};
     use flock_multilinear::fold_low;
     use flock_transcript::challenger::{Challenger, FsChallenger};
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn single_worker_native_fold_preserves_proof_without_allocating_next_buffers() {
+        let mut rng = Rng::new(0x181c_bb26);
+        let a = rng.f128_vec(1 << 15);
+        let b = rng.f128_vec(a.len());
+        let mut reference = ProverScratch::with_fold_buffers([
+            Vec::with_capacity(a.len() / 2),
+            Vec::with_capacity(b.len() / 2),
+        ]);
+        reference.a = a.clone();
+        reference.b = b.clone();
+        let mut compact = ProverScratch {
+            a,
+            b,
+            ..Default::default()
+        };
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| {
+                let mut old_ch = FsChallenger::new(b"mikros-in-place-inner-product-test");
+                let mut new_ch = old_ch.clone();
+                assert_eq!(
+                    prove_native(&mut compact, None, &mut new_ch),
+                    prove_native(&mut reference, None, &mut old_ch)
+                );
+                assert_eq!(new_ch.sample_f128(), old_ch.sample_f128());
+            });
+        assert_eq!(
+            [compact.a_next.capacity(), compact.b_next.capacity()],
+            [0, 0]
+        );
+    }
 
     #[test]
     fn checked_initial_message_matches_dot_and_scalar_message() {

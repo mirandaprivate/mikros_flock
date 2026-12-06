@@ -5,13 +5,18 @@ use std::sync::OnceLock;
 
 const KAPPA: usize = 128;
 type Weights = [u8; KAPPA];
+#[cfg(not(target_arch = "aarch64"))]
 type NibbleMaps = [[F128; 16]; 2];
+#[cfg(target_arch = "aarch64")]
+type FingerprintMap = [F128; 256];
+#[cfg(not(target_arch = "aarch64"))]
+type FingerprintMap = NibbleMaps;
 
 pub(super) struct Plan<'a> {
     children: &'a Polys,
     columns: &'static [Weights],
     values: Vec<F128>,
-    maps: Vec<NibbleMaps>,
+    maps: Vec<FingerprintMap>,
 }
 
 pub(super) struct Scratch {
@@ -44,6 +49,20 @@ impl<'a> Plan<'a> {
             })
             .collect();
         let basis = domain.field.base.basis();
+        #[cfg(target_arch = "aarch64")]
+        let maps = values
+            .iter()
+            .map(|&value| {
+                let images: [F128; 8] = std::array::from_fn(|i| basis[i] * value);
+                let mut table = [F128::ZERO; 256];
+                for index in 1usize..256 {
+                    table[index] =
+                        table[index & (index - 1)] + images[index.trailing_zeros() as usize];
+                }
+                table
+            })
+            .collect();
+        #[cfg(not(target_arch = "aarch64"))]
         let maps = values
             .iter()
             .map(|&value| {
@@ -108,13 +127,18 @@ impl<'a> Plan<'a> {
                 }
             }
         }
-        out.fill(F128::ZERO);
-        while active != 0 {
-            let h = active.trailing_zeros() as usize;
-            active &= active - 1;
-            let [lo, hi] = &self.maps[h];
-            for (dst, &weight) in out.iter_mut().zip(&scratch.by_count[h]) {
-                *dst += lo[(weight & 15) as usize] + hi[(weight >> 4) as usize];
+        #[cfg(target_arch = "aarch64")]
+        evaluate_tiles(&self.maps, &scratch.by_count, active, out);
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            out.fill(F128::ZERO);
+            while active != 0 {
+                let h = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let [lo, hi] = &self.maps[h];
+                for (dst, &weight) in out.iter_mut().zip(&scratch.by_count[h]) {
+                    *dst += lo[(weight & 15) as usize] + hi[(weight >> 4) as usize];
+                }
             }
         }
     }
@@ -137,6 +161,46 @@ impl<'a> Plan<'a> {
         self.children
             .degree
             .saturating_sub(coefficients.trailing_zeros() as usize)
+    }
+}
+
+/// Apply active count maps while each stripe of output columns stays live in
+/// registers. Keep a compact list so the inner loop touches only used groups.
+#[cfg(target_arch = "aarch64")]
+fn evaluate_tiles(
+    maps: &[FingerprintMap],
+    weights: &[Weights],
+    mut active: u128,
+    out: &mut [F128],
+) {
+    use std::arch::aarch64::{vdupq_n_u64, veorq_u64, vld1q_u64, vst1q_u64};
+
+    const LANES: usize = 4;
+    let mut groups = [(&maps[0], &weights[0]); KAPPA / 2 + 1];
+    let mut count = 0;
+    while active != 0 {
+        let h = active.trailing_zeros() as usize;
+        active &= active - 1;
+        groups[count] = (&maps[h], &weights[h]);
+        count += 1;
+    }
+
+    // SAFETY: NEON is available on AArch64. Each map entry and output F128
+    // contains two u64s. Byte weights can index every entry of each full map.
+    unsafe {
+        for (tile, output) in out.as_chunks_mut::<LANES>().0.iter_mut().enumerate() {
+            let mut sums = [vdupq_n_u64(0); LANES];
+            for &(map, weights) in &groups[..count] {
+                let samples = &weights.as_chunks::<LANES>().0[tile];
+                for (sum, &weight) in sums.iter_mut().zip(samples) {
+                    let entry = (&map[usize::from(weight)] as *const F128).cast();
+                    *sum = veorq_u64(*sum, vld1q_u64(entry));
+                }
+            }
+            for (dst, sum) in output.iter_mut().zip(sums) {
+                vst1q_u64((dst as *mut F128).cast(), sum);
+            }
+        }
     }
 }
 

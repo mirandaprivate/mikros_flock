@@ -1,6 +1,9 @@
 //! Short monic products over the packed protocol's K8/K16 coefficient field.
 use crate::field::FastField;
 
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+mod aarch64;
+
 /// Multiply degree-`d` monic polynomials, storing the `2*d` nonmonic terms.
 /// The field and raw coefficient byte order match the existing packed layers.
 #[inline]
@@ -15,6 +18,13 @@ pub(super) fn convolve<const BYTES: usize>(
     assert_eq!(out.len(), 2 * a.len());
 
     #[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
+    match (BYTES, a.len()) {
+        (_, 2) => return native::convolve::<BYTES, 2>(a, b, out, field),
+        (_, 4) => return native::convolve::<BYTES, 4>(a, b, out, field),
+        (1, 8) => return native::convolve::<BYTES, 8>(a, b, out, field),
+        _ => {}
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
     match (BYTES, a.len()) {
         (_, 2) => return native::convolve::<BYTES, 2>(a, b, out, field),
         (_, 4) => return native::convolve::<BYTES, 4>(a, b, out, field),
@@ -44,7 +54,17 @@ pub(super) fn convolve_bytes<const BYTES: usize>(
         (1, 8) => native::convolve_bytes::<BYTES, 8>(a, b, out, field),
         _ => unreachable!(),
     }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "pclmulqdq")))]
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    match (BYTES, a.len()) {
+        (1, 2) | (2, 4) => native::convolve_bytes::<BYTES, 2>(a, b, out, field),
+        (1, 4) | (2, 8) => native::convolve_bytes::<BYTES, 4>(a, b, out, field),
+        (1, 8) => native::convolve_bytes::<BYTES, 8>(a, b, out, field),
+        _ => unreachable!(),
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+        all(target_arch = "aarch64", target_feature = "aes")
+    )))]
     {
         let degree = a.len() / BYTES;
         let decode = |source: &[u8]| -> [u16; 8] {
@@ -89,11 +109,16 @@ fn scalar<const BYTES: usize>(a: &[u16], b: &[u16], out: &mut [u16], field: &Fas
     add_monic_terms(a, b, out);
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "pclmulqdq"))]
+#[cfg(any(
+    all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    all(target_arch = "aarch64", target_feature = "aes")
+))]
 mod native {
     use super::{FastField, add_monic_terms};
     use flock_field::gf2_8::gf8_reduce;
-    use std::{arch::x86_64::*, sync::OnceLock};
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    use std::sync::OnceLock;
 
     // The high two bytes of a product index 1 KiB of fixed K16 reduction
     // tables. Derive them from the existing SmallField polynomial.
@@ -185,15 +210,9 @@ mod native {
 
     #[inline]
     fn carryless(a: u64, b: u64) -> u128 {
-        // SAFETY: the containing module is built only for a target with
-        // PCLMULQDQ. The intrinsic returns the two limbs of the polynomial
-        // product in little-endian order and requires no memory accesses.
-        unsafe {
-            std::mem::transmute(_mm_clmulepi64_si128::<0>(
-                _mm_set_epi64x(0, a as i64),
-                _mm_set_epi64x(0, b as i64),
-            ))
-        }
+        // The shared primitive retains x86 PCLMULQDQ and selects ARM PMULL
+        // only when aes is enabled. Both return the full polynomial product.
+        crate::field::carryless(a, b)
     }
 
     /// Coefficients take up no more than half their lane: a carryless product
@@ -257,6 +276,7 @@ mod native {
         add_monic_terms(a, b, out);
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[inline]
     fn reduce8_lanes(product: u128) -> __m128i {
         // SAFETY: SSE2 is part of the x86_64 baseline. The shifts operate
@@ -288,6 +308,7 @@ mod native {
             _ => unreachable!(),
         };
         let widen = |word: u64| -> u128 {
+            #[cfg(target_arch = "x86_64")]
             // SAFETY: SSE2 is part of the x86_64 baseline. Widen groups of
             // one or two bytes with zero padding; no pointer casts are used.
             unsafe {
@@ -300,6 +321,8 @@ mod native {
                 };
                 std::mem::transmute::<__m128i, u128>(lanes)
             }
+            #[cfg(target_arch = "aarch64")]
+            super::aarch64::widen::<BYTES>(word)
         };
         let a = raw(a);
         let b = raw(b);
@@ -307,6 +330,7 @@ mod native {
         let product = packed_product(widen(a), widen(b), packed_bits);
         let mut monic = u128::from(a ^ b) << (8 * BYTES * DEGREE);
         if BYTES == 1 {
+            #[cfg(target_arch = "x86_64")]
             // SAFETY: the polynomial reduction leaves every 16-bit lane
             // in 0..=255, so unsigned saturation simply packs the low bytes.
             let coefficients = unsafe {
@@ -315,6 +339,8 @@ mod native {
                     reduce8_lanes(product[1]),
                 ))
             };
+            #[cfg(target_arch = "aarch64")]
+            let coefficients = super::aarch64::reduce8_lanes(product);
             out.copy_from_slice(&(coefficients ^ monic).to_le_bytes()[..2 * DEGREE]);
         } else {
             #[cfg(target_feature = "avx2")]
@@ -375,9 +401,10 @@ mod tests {
             }
         }
         assert_eq!(expected.pop(), Some(1));
-        let mut output = vec![u16::MAX; 2 * degree];
-        convolve::<BYTES>(a, b, &mut output, field);
-        assert_eq!(output, expected);
+        let mut guarded = vec![u16::MAX; 2 * degree + 2];
+        convolve::<BYTES>(a, b, &mut guarded[1..2 * degree + 1], field);
+        assert_eq!(&guarded[1..2 * degree + 1], expected);
+        assert_eq!([guarded[0], guarded[2 * degree + 1]], [u16::MAX; 2]);
         if degree >= 2 {
             let encode = |input: &[u16], padding: usize| {
                 let mut bytes = vec![0xa5; padding];
@@ -433,5 +460,55 @@ mod tests {
     fn monic_products_match_independent_field_convolution() {
         compare::<1>(&[1, 2, 4, 8]);
         compare::<2>(&[1, 2, 4]);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    #[test]
+    fn arm_packed_products_cover_every_input_basis_pair_and_both_product_limbs() {
+        fn basis_pairs<const BYTES: usize>(degree: usize) {
+            let field = FastField::for_width(8 * BYTES).unwrap();
+            let bits = degree * 8 * BYTES;
+            for i in 0..bits {
+                for j in 0..bits {
+                    let mut a = vec![0; degree];
+                    let mut b = vec![0; degree];
+                    a[i / (8 * BYTES)] = 1 << (i % (8 * BYTES));
+                    b[j / (8 * BYTES)] = 1 << (j % (8 * BYTES));
+                    assert_product::<BYTES>(&a, &b, field);
+                }
+            }
+        }
+        basis_pairs::<1>(8);
+        basis_pairs::<2>(4);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    #[test]
+    fn arm_widening_has_independent_zero_padded_coefficient_lanes() {
+        for word in [0u64, 1, u64::MAX, 1 << 63, 0x1122_3344_5566_7788] {
+            let expected8 = (0..8).fold(0u128, |wide, i| {
+                wide | (u128::from((word >> (8 * i)) & 255) << (16 * i))
+            });
+            let expected16 = (0..4).fold(0u128, |wide, i| {
+                wide | (u128::from((word >> (16 * i)) & 65535) << (32 * i))
+            });
+            assert_eq!(aarch64::widen::<1>(word), expected8);
+            assert_eq!(aarch64::widen::<2>(word), expected16);
+        }
+    }
+
+    #[test]
+    fn invalid_byte_shapes_leave_output_guards_unchanged() {
+        let field = FastField::for_width(8).unwrap();
+        for (left, right, output) in [(2, 1, 4), (2, 2, 3), (0, 0, 0), (3, 3, 6)] {
+            let a = vec![1; left];
+            let b = vec![2; right];
+            let mut out = vec![0xa5; output + 2];
+            let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                convolve_bytes::<1>(&a, &b, &mut out[1..output + 1], field);
+            }));
+            assert!(status.is_err());
+            assert_eq!(out, vec![0xa5; output + 2]);
+        }
     }
 }

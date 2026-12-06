@@ -13,6 +13,12 @@ use rayon::prelude::*;
 use std::sync::OnceLock;
 
 #[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+pub(super) mod aarch64;
+#[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
     target_feature = "vpclmulqdq"
@@ -71,20 +77,27 @@ impl Scratch {
 
 /// Decompose shared equality weights into `K64 + alpha * K64`. Convert
 /// each weight once; the row loop only accumulates unreduced K64 products.
-struct Coordinates {
+pub(super) struct Coordinates {
     alpha: F128,
     decode: Vec<[F128; 256]>,
     embed_product: Vec<[F128; 256]>,
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
+    #[cfg(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ),
+        all(
+            target_arch = "aarch64",
+            target_feature = "aes",
+            target_endian = "little"
+        )
     ))]
     x64: F128,
 }
 
 impl Coordinates {
-    fn shared() -> &'static Self {
+    pub(super) fn shared() -> &'static Self {
         static COORDINATES: OnceLock<Coordinates> = OnceLock::new();
         COORDINATES.get_or_init(|| {
             let field = FastField::for_width(64).unwrap();
@@ -106,14 +119,33 @@ impl Coordinates {
                 alpha,
                 decode: linear_tables(&inverse.map(from_raw)),
                 embed_product: linear_tables(&powers),
-                #[cfg(all(
-                    target_arch = "x86_64",
-                    target_feature = "avx512f",
-                    target_feature = "vpclmulqdq"
+                #[cfg(any(
+                    all(
+                        target_arch = "x86_64",
+                        target_feature = "avx512f",
+                        target_feature = "vpclmulqdq"
+                    ),
+                    all(
+                        target_arch = "aarch64",
+                        target_feature = "aes",
+                        target_endian = "little"
+                    )
                 ))]
                 x64: beta64,
             }
         })
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    pub(super) fn coordinates(&self, value: F128) -> [u64; 2] {
+        let word = raw(evaluate_linear(&self.decode, raw(value)));
+        [word as u64, (word >> 64) as u64]
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    pub(super) fn compose(&self, [lo, hi]: [u128; 2]) -> F128 {
+        evaluate_linear(&self.embed_product, lo)
+            + self.alpha * evaluate_linear(&self.embed_product, hi)
     }
 
     fn block(
@@ -127,13 +159,24 @@ impl Coordinates {
         let range = start * 32..(start + weights.len()) * 32;
         let parents = parent.map(|p| &p.bytes[range.clone()]);
         let leaves = &leaves.bytes[range];
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "vpclmulqdq"
+        #[cfg(any(
+            all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "vpclmulqdq"
+            ),
+            all(
+                target_arch = "aarch64",
+                target_feature = "aes",
+                target_endian = "little"
+            )
         ))]
         if weights.len() % 4 == 0 {
-            let (products, high_products) = avx512::block(leaves, parents, weights);
+            #[cfg(target_arch = "aarch64")]
+            use aarch64 as native;
+            #[cfg(target_arch = "x86_64")]
+            use avx512 as native;
+            let (products, high_products) = native::block(leaves, parents, weights);
             let has_high = [parent.is_none(), false, parent.is_none(), false, true];
             return std::array::from_fn(|i| {
                 let evaluate = |j| {
@@ -178,32 +221,48 @@ impl Coordinates {
 }
 
 fn use_coordinates(rows: usize) -> bool {
-    rows >= 32 && cfg!(all(target_arch = "x86_64", target_feature = "pclmulqdq"))
+    rows >= 32
+        && cfg!(any(
+            all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+            all(
+                target_arch = "aarch64",
+                target_feature = "aes",
+                target_endian = "little"
+            )
+        ))
 }
 
 pub(super) fn warmup_hadamard() {
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
+    #[cfg(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ),
+        all(target_arch = "aarch64", target_feature = "aes")
     ))]
     Coordinates::shared();
 }
 
 /// Weighted products at nodes 0 and 1, followed by the constant quotient.
 pub(super) fn hadamard(a: &[F128], b: &[F128], rows: &[[F128; 2]]) -> Option<[F128; 3]> {
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
+    #[cfg(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ),
+        all(target_arch = "aarch64", target_feature = "aes")
     ))]
     if a.len() == b.len()
         && a.len().is_power_of_two()
         && a.len().ilog2() as usize == rows.len()
-        && use_coordinates(a.len())
+        && a.len() >= 32
     {
         use flock_core::pcs::functional::row_weights;
         let tower = Coordinates::shared();
+        #[cfg(target_arch = "aarch64")]
+        let field = FastField::for_width(64).ok()?;
         let n_lo = (rows.len() / 2).clamp(5, 11);
         let (lo, hi) = rows.split_at(n_lo);
         let weights = row_weights(lo)
@@ -220,17 +279,46 @@ pub(super) fn hadamard(a: &[F128], b: &[F128], rows: &[[F128; 2]]) -> Option<[F1
             .map(|(tile, &weight)| {
                 let start = tile * weights.len();
                 let end = start + weights.len();
-                // SAFETY: The build enables the instructions, and the three
-                // equally sized slices contain complete groups of four words.
-                let (low, high) =
-                    unsafe { avx512::hadamard(&a[start..end], &b[start..end], &weights) };
-                std::array::from_fn(|i| {
-                    let evaluate = |j| {
-                        evaluate_linear(&tower.embed_product, low[i][j])
-                            + tower.x64 * evaluate_linear(&tower.embed_product, high[i][j])
-                    };
-                    weight * (evaluate(0) + tower.alpha * evaluate(1))
-                })
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let mut products = [[0; 2]; 3];
+                    for ((a, b), &[lo, hi]) in
+                        a[start..end].iter().zip(&b[start..end]).zip(&weights)
+                    {
+                        let multiply = |a, b| field.multiply(u128::from(a), u128::from(b)) as u64;
+                        let values = [
+                            multiply(a.lo, b.lo),
+                            multiply(a.hi, b.hi),
+                            multiply(a.lo ^ a.hi, b.lo ^ b.hi),
+                        ];
+                        for ([acc_lo, acc_hi], value) in products.iter_mut().zip(values) {
+                            *acc_lo ^= carryless(value, lo);
+                            *acc_hi ^= carryless(value, hi);
+                        }
+                    }
+                    // Applying the two relative coordinates to beta evaluates
+                    // the unreduced K64 products in the extension, once per
+                    // tile. The weighted sum can then absorb the high factor.
+                    products.map(|[lo, hi]| {
+                        weight
+                            * (evaluate_linear(&tower.embed_product, lo)
+                                + tower.alpha * evaluate_linear(&tower.embed_product, hi))
+                    })
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    // SAFETY: The build enables the instructions, and the three
+                    // equally sized slices contain complete groups of four words.
+                    let (low, high) =
+                        unsafe { avx512::hadamard(&a[start..end], &b[start..end], &weights) };
+                    std::array::from_fn(|i| {
+                        let evaluate = |j| {
+                            evaluate_linear(&tower.embed_product, low[i][j])
+                                + tower.x64 * evaluate_linear(&tower.embed_product, high[i][j])
+                        };
+                        weight * (evaluate(0) + tower.alpha * evaluate(1))
+                    })
+                }
             })
             .reduce(
                 || [F128::ZERO; 3],
@@ -518,10 +606,13 @@ mod tests {
         }
     }
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
+    #[cfg(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ),
+        all(target_arch = "aarch64", target_feature = "aes")
     ))]
     #[test]
     fn k64_hadamard_matches_independent_extension_field_products() {
@@ -549,10 +640,13 @@ mod tests {
                         sums[2] += weight * (a0 + a1) * (b0 + b1);
                         sums
                     });
-            assert_eq!(
-                hadamard(&a, &b, &rows),
-                use_coordinates(a.len()).then_some(expected)
-            );
+            for threads in [1, 4] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                assert_eq!(pool.install(|| hadamard(&a, &b, &rows)), Some(expected));
+            }
         }
     }
 

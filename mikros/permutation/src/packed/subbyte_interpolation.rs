@@ -6,6 +6,8 @@ use std::sync::OnceLock;
 const NIBBLES: usize = 32;
 const ENTRIES: usize = 16;
 
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
 #[cfg(target_arch = "x86_64")]
 mod avx512;
 #[cfg(target_arch = "x86_64")]
@@ -14,7 +16,10 @@ mod k1;
 pub(super) struct Plan {
     bits: usize,
     kappa: usize,
+    #[cfg(not(target_arch = "aarch64"))]
     maps: &'static [u8],
+    #[cfg(target_arch = "aarch64")]
+    neon: &'static aarch64::Plan,
     #[cfg(target_arch = "x86_64")]
     avx2: bool,
     #[cfg(target_arch = "x86_64")]
@@ -36,7 +41,10 @@ impl Plan {
         Self {
             bits,
             kappa: domain.kappa,
+            #[cfg(not(target_arch = "aarch64"))]
             maps,
+            #[cfg(target_arch = "aarch64")]
+            neon: aarch64::plan(bits, maps),
             #[cfg(target_arch = "x86_64")]
             avx2: std::is_x86_feature_detected!("avx2"),
             #[cfg(target_arch = "x86_64")]
@@ -119,6 +127,17 @@ impl Plan {
             input
         } else {
             let planes = &mut transposed[..input.len()];
+            #[cfg(target_arch = "aarch64")]
+            if self.bits == 4 && matches!(degree, 2 | 4 | 8 | 16) {
+                aarch64::transpose_k4(input, degree, planes);
+            } else if self.bits == 2 && matches!(degree, 2 | 4 | 8 | 16 | 32) {
+                aarch64::transpose_k2(input, degree, planes);
+            } else if self.bits == 1 && matches!(degree, 2 | 4 | 8) {
+                aarch64::transpose_k1(input, degree, planes);
+            } else {
+                transpose_digits(input, self.bits, degree, planes);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
             transpose_digits(input, self.bits, degree, planes);
             planes
         };
@@ -140,6 +159,9 @@ impl Plan {
                 }
             };
         }
+        #[cfg(target_arch = "aarch64")]
+        self.neon.expand(planes, out);
+        #[cfg(not(target_arch = "aarch64"))]
         match self.kappa {
             32 => apply_maps::<32>(planes, self.maps, out),
             64 => apply_maps::<64>(planes, self.maps, out),
@@ -149,6 +171,16 @@ impl Plan {
     }
 
     pub(super) fn native_leaf_products(&self, children: &[u8; 32], out: &mut [u8]) -> bool {
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        {
+            match self.bits {
+                1 => aarch64::leaf_products::<8, 8>(self.neon, children, out),
+                2 => aarch64::leaf_products::<4, 4>(self.neon, children, out),
+                4 => aarch64::k4_leaf_products(self.neon, children, out.try_into().unwrap()),
+                _ => unreachable!("unsupported packed field width"),
+            }
+            return true;
+        }
         #[cfg(target_arch = "x86_64")]
         if let Some(plan) = self.k1 {
             // SAFETY: The native plan checks GFNI and AVX-512 at construction.
@@ -167,8 +199,11 @@ impl Plan {
             unsafe { plan.leaf_products(children, out.try_into().unwrap()) };
             return true;
         }
-        let _ = (children, out);
-        false
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+        {
+            let _ = (children, out);
+            false
+        }
     }
 
     pub(super) fn native_hadamard_available(bits: usize) -> bool {
@@ -315,6 +350,7 @@ fn offsets(index: usize, byte: u8, kappa: usize) -> [usize; 2] {
     ]
 }
 
+#[cfg(any(test, not(target_arch = "aarch64")))]
 fn apply_maps<const KAPPA: usize>(planes: &[u8], maps: &[u8], out: &mut [u8]) {
     for (plane, out) in planes.chunks_exact(16).zip(out.chunks_exact_mut(KAPPA)) {
         let mut sum = [0; KAPPA];

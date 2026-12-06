@@ -32,13 +32,29 @@ extension-field folding (`switchover`).
 
 ## Build
 
-**CPU requirement for reported performance:** Mikros relies on **GFNI and
-AVX-512 (`avx512f`, `avx512bw`)** for efficient extension-field operations.
-GFNI accelerates GF(256) coordinate multiplication and basis conversion;
-vectorized GF(2^128) multiplication additionally uses **VPCLMULQDQ**.
-**On personal computers without these CPU features, Mikros uses slower fallback
-kernels and is unlikely to achieve the efficiency reported for the server.**
-Enabling `-C target-cpu=native` does not provide instructions missing from the CPU.
+**CPU features and architecture dispatch:** The reported x86 server results use
+**GFNI and AVX-512 (`avx512f`, `avx512bw`)**. GFNI accelerates GF(256)
+coordinate multiplication and basis conversion; vectorized GF(2^128)
+multiplication additionally uses **VPCLMULQDQ**.
+The current implementation also has **ARM64 NEON** kernels for Hadamard
+aggregation and packed coefficient projection, plus **PMULL** for intermediate
+field polynomial products when the `aes` target feature is enabled.
+Byte-field supplementary products use a specialized short convolution with
+the existing GF(256) multiplication tables on ARM64.
+ARM kernels also cover packed sub-byte interpolation/convolution, factored
+row-weight aggregation, the binary Hadamard quotient, and packed K8/K16 monic
+products. Intermediate K32/K64 reduction uses PMULL reciprocals when `aes`
+is enabled. Challenge-dependent weight tables are built online; the protocol
+and serialized proof format are unchanged.
+The x86 kernels and portable reference implementations remain available.
+These paths compute the same proof and terminal claims; their relative speed
+depends on the CPU, field width and workload. Enabling `-C target-cpu=native`
+selects features available on the build machine.
+
+The `pio_bitwidth` paper benchmark below deliberately builds frozen paper
+sources. It does not include subsequent engineering optimizations in the
+current source tree. Use the current `single_instance` worker for end-to-end
+measurements of those changes; keep its results separate from the paper logs.
 
 Run the following commands from the repository root in a Linux Bash shell.
 The hash and Hadamard experiments default to one thread pinned to one CPU and
@@ -320,6 +336,36 @@ The driver verifies the bundled paper source snapshot and builds three standalon
 workers with the pinned toolchain and benchmark profile. All three use the system
 allocator defaults. The table, raw records, and worker hashes are under
 `target/paper-results/pio-bitwidth/`. Use `single_instance` for Table 5.
+
+For engineering measurements of the **current** permutation implementation,
+the following worker retains the frozen fixture, timers and independent source
+checks while linking the current workspace. Arguments are `LOG_N BITS THREADS
+REPS WARMUPS SEED`; run one process at a time and record the source revision.
+
+```bash
+cargo +nightly-2026-03-21 build --profile bench --locked -p mikros --example permutation_bitwidth
+target/release/examples/permutation_bitwidth 20 8 1 5 2 97
+```
+
+On macOS, run all three PIOPs against the current workspace with:
+
+```bash
+python3 scripts/benchmark_piop_current_macos.py --log-n 20
+```
+
+This uses ten timed proofs per bit width after excluded warmups, plus three
+fresh processes for peak RSS. Results, CSV and raw records are saved under
+`target/local-reproduction/piop-current/`. The input fixtures and the
+benchmark-only Laurent inner-product helpers retain their frozen-paper
+definitions; the workers link the complete current libraries.
+
+Use `--compact-permutation-fixture` with a separate output directory to measure
+RSS without the two materialized `u128` originals. It generates the same inputs,
+releases the setup shuffle before proving, and regenerates the logical sources
+for independent checks. The default fixture retains the paper's process RSS
+scope. The standalone ARM permutation worker also supports `--checkpoints` at
+1, 2, 4 and 8 bits. This reduces retained coefficient storage by reconstructing
+missing layers within the prover timer.
 
 ### 6. Bitwidth-aware indexed lookup
 

@@ -10,9 +10,14 @@ use flock_transcript::challenger::Challenger;
 use rayon::prelude::*;
 use std::{mem::swap, time::Instant};
 
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+mod aarch64;
+
 pub(crate) struct FoldScratch<const N: usize> {
     cur: [[Vec<F128>; 2]; N],
     next: [[Vec<F128>; 2]; N],
+    reclaimed: Option<[Vec<F128>; N]>,
+    in_place: bool,
 }
 
 impl<const N: usize> FoldScratch<N> {
@@ -21,13 +26,41 @@ impl<const N: usize> FoldScratch<N> {
         Self {
             cur: buffers(),
             next: buffers(),
+            reclaimed: None,
+            in_place: false,
         }
     }
 
     /// The final weighted layer needs the same fold capacity as the extension
     /// GKR tree. Earlier weighted layers write smaller prefixes of these buffers.
     pub(crate) fn for_tree(log_len: usize) -> Self {
-        Self::allocate(fold_capacity(log_len), flock_core::alloc_zeroed_vec)
+        let capacity = fold_capacity(log_len);
+        if cfg!(all(target_arch = "aarch64", target_feature = "aes"))
+            && log_len >= 15
+            && rayon::current_num_threads() == 1
+        {
+            Self {
+                cur: std::array::from_fn(|_| {
+                    std::array::from_fn(|_| flock_core::alloc_zeroed_vec(capacity))
+                }),
+                next: std::array::from_fn(|_| [Vec::new(), Vec::new()]),
+                reclaimed: None,
+                in_place: true,
+            }
+        } else {
+            Self::allocate(capacity, flock_core::alloc_zeroed_vec)
+        }
+    }
+
+    /// Use the previous dense layer for both fold lanes. The first GKR
+    /// layer has no sumcheck variables and needs no scratch allocation.
+    pub(crate) fn for_reclaimed_tree() -> Self {
+        Self {
+            cur: std::array::from_fn(|_| [Vec::new(), Vec::new()]),
+            next: std::array::from_fn(|_| [Vec::new(), Vec::new()]),
+            reclaimed: Some(std::array::from_fn(|_| Vec::new())),
+            in_place: true,
+        }
     }
 
     fn recycle(self) {
@@ -37,12 +70,24 @@ impl<const N: usize> FoldScratch<N> {
     }
 }
 
-fn fold_capacity(log_len: usize) -> usize {
-    if log_len > 1 {
-        1 << (log_len - 2)
+fn fold_slices<'a, const N: usize>(
+    cur: &'a mut [[Vec<F128>; 2]; N],
+    reclaimed: &'a mut Option<[Vec<F128>; N]>,
+    side: usize,
+) -> [&'a mut [F128]; 2] {
+    if let Some(storage) = reclaimed {
+        let buffer = &mut storage[side];
+        let half = buffer.len() / 2;
+        let (a, b) = buffer.split_at_mut(half);
+        [a, b]
     } else {
-        0
+        let [a, b] = &mut cur[side];
+        [a, b]
     }
+}
+
+fn fold_capacity(log_len: usize) -> usize {
+    if log_len > 1 { 1 << (log_len - 2) } else { 0 }
 }
 
 #[derive(Clone, Copy)]
@@ -185,6 +230,10 @@ fn dense_block_message<const RECOVER_ONE: bool>(
     start: usize,
     weights: &[F128],
 ) -> [F128; 3] {
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    if weights.len() >= 8 {
+        return aarch64::message::<RECOVER_ONE>(input, start, weights);
+    }
     let mut sums = [F256Unreduced::ZERO; 3];
     #[allow(unused_mut)] // advanced by the cfg-gated four-lane kernel
     let mut cursor = 0;
@@ -260,6 +309,36 @@ fn message<const RECOVER_ONE: bool>(
             .map(compute)
             .reduce(|| [F128::ZERO; 3], add)
     }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+fn message_infinity(
+    input: Input<'_>,
+    weights: &SplitEqGhash,
+    tail: Option<ConstantTail>,
+) -> F128 {
+    let dense = match input {
+        Input::Interleaved(children) => DenseInput::Interleaved(children),
+        Input::Separate(a, b) => DenseInput::Separate(a, b),
+        Input::Compact(_) => unreachable!("this reduction uses dense inputs"),
+    };
+    let chunk = weights.lo.len();
+    assert_eq!(input.len(), 2 * chunk * weights.hi.len());
+    weights
+        .hi
+        .iter()
+        .enumerate()
+        .fold(F128::ZERO, |sum, (hi, &weight)| {
+            let start = 2 * hi * chunk;
+            if tail.is_some_and(|tail| start >= tail.start) {
+                return sum;
+            }
+            sum + weight * aarch64::message_infinity(
+                dense,
+                start / 2,
+                &weights.lo,
+            )
+        })
 }
 
 fn fold_block(input: Input<'_>, base: usize, a: &mut [F128], b: &mut [F128], r: F128) {
@@ -360,6 +439,53 @@ fn fold_message_register<const RECOVER_ONE: bool>(
     })
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+fn fold_owned<const RECOVER_ONE: bool>(
+    [a, b]: [&mut [F128]; 2],
+    len: usize,
+    challenge: F128,
+    next: Option<&SplitEqGhash>,
+    tail: Option<ConstantTail>,
+) -> Option<[F128; 3]> {
+    let a = &mut a[..len];
+    let b = &mut b[..len];
+    let Some(weights) = next else {
+        // Only the last binding has no following message.
+        let [x, y]: &mut [F128; 2] = a.try_into().unwrap();
+        *x += challenge * (*x + *y);
+        let [x, y]: &mut [F128; 2] = b.try_into().unwrap();
+        *x += challenge * (*x + *y);
+        return None;
+    };
+    let chunk = 2 * weights.lo.len();
+    assert_eq!(a.len() / 2, chunk * weights.hi.len());
+    let mut sum = [F128::ZERO; 3];
+    for (hi, &weight) in weights.hi.iter().enumerate() {
+        let start = hi * chunk;
+        let block = match tail {
+            Some(tail) if 2 * start >= tail.start => {
+                a[start..start + chunk].fill(tail.a);
+                b[start..start + chunk].fill(tail.b);
+                tail.message::<RECOVER_ONE>()
+            }
+            _ => aarch64::fold_in_place::<RECOVER_ONE>(a, b, start, challenge, &weights.lo),
+        };
+        sum = add(sum, block.map(|x| x * weight));
+    }
+    Some(sum)
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+fn fold_owned<const RECOVER_ONE: bool>(
+    _inputs: [&mut [F128]; 2],
+    _len: usize,
+    _challenge: F128,
+    _next: Option<&SplitEqGhash>,
+    _tail: Option<ConstantTail>,
+) -> Option<[F128; 3]> {
+    unreachable!("single-buffer scratch is only built for the AArch64 prover")
+}
+
 fn fold_message_register_block<const RECOVER_ONE: bool>(
     input: Input<'_>,
     base: usize,
@@ -372,6 +498,17 @@ fn fold_message_register_block<const RECOVER_ONE: bool>(
     assert_eq!(a.len() % 2, 0);
     assert_eq!(a.len() / 2, weights.len());
     assert!(base <= input.len() / 2 && a.len() <= input.len() / 2 - base);
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    if weights.len() >= 8 {
+        let dense = match input {
+            Input::Separate(x, y) => Some(DenseInput::Separate(x, y)),
+            Input::Interleaved(x) => Some(DenseInput::Interleaved(x)),
+            Input::Compact(_) => None,
+        };
+        if let Some(dense) = dense {
+            return aarch64::fold::<RECOVER_ONE>(dense, base, a, b, r, weights);
+        }
+    }
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -652,7 +789,8 @@ pub(crate) fn prove<C: Challenger>(
     p: &mut Timings,
     stream: bool,
 ) -> (TreeProof, LeafClaim) {
-    let ([proof], [claim]) = prove_impl::<false, 1, C>([tree], c, p, stream, true, false, None);
+    let ([proof], [claim]) =
+        prove_impl::<false, 1, C>([tree], c, p, stream, true, false, None, false);
     (proof, claim)
 }
 
@@ -662,7 +800,8 @@ pub(crate) fn prove_register<C: Challenger>(
     p: &mut Timings,
     stream: bool,
 ) -> (TreeProof, LeafClaim) {
-    let ([proof], [claim]) = prove_impl::<true, 1, C>([tree], c, p, stream, true, false, None);
+    let ([proof], [claim]) =
+        prove_impl::<true, 1, C>([tree], c, p, stream, true, false, None, false);
     (proof, claim)
 }
 
@@ -678,9 +817,9 @@ pub(crate) fn prove_pair<C: Challenger>(
     register: bool,
 ) -> ([TreeProof; 2], [LeafClaim; 2]) {
     if register {
-        prove_impl::<true, 2, C>([left, right], c, p, stream, true, false, None)
+        prove_impl::<true, 2, C>([left, right], c, p, stream, true, false, None, false)
     } else {
-        prove_impl::<false, 2, C>([left, right], c, p, stream, true, false, None)
+        prove_impl::<false, 2, C>([left, right], c, p, stream, true, false, None, false)
     }
 }
 
@@ -692,13 +831,26 @@ pub(crate) fn prove_pair_bounded<C: Challenger>(
     c: &mut C,
     p: &mut Timings,
     scratch: Option<&mut FoldScratch<2>>,
+    reuse_first_endpoints: bool,
 ) -> ([TreeProof; 2], [LeafClaim; 2]) {
-    let recover_one = cfg!(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "vpclmulqdq"
+    let recover_one = cfg!(any(
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ),
+        all(target_arch = "aarch64", target_feature = "aes")
     ));
-    prove_impl::<true, 2, C>([left, right], c, p, true, false, recover_one, scratch)
+    prove_impl::<true, 2, C>(
+        [left, right],
+        c,
+        p,
+        true,
+        false,
+        recover_one,
+        scratch,
+        reuse_first_endpoints,
+    )
 }
 
 fn prove_impl<const REGISTER_FOLD: bool, const N: usize, C: Challenger>(
@@ -709,6 +861,7 @@ fn prove_impl<const REGISTER_FOLD: bool, const N: usize, C: Challenger>(
     recycle: bool,
     recover_one: bool,
     scratch: Option<&mut FoldScratch<N>>,
+    reuse_first_endpoints: bool,
 ) -> ([TreeProof; N], [LeafClaim; N]) {
     let log_len = trees[0].log_len();
     assert!(trees.iter().all(|tree| tree.log_len() == log_len));
@@ -716,6 +869,10 @@ fn prove_impl<const REGISTER_FOLD: bool, const N: usize, C: Challenger>(
     let mut point = Vec::new();
     let mut claims = std::array::from_fn::<_, N, _>(|j| trees[j].root());
     let mut layers = std::array::from_fn::<_, N, _>(|_| Vec::with_capacity(log_len));
+    #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+    let mut first_endpoints: Option<[(F128, F128); N]> = None;
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "aes")))]
+    let _ = reuse_first_endpoints;
     let capacity = fold_capacity(log_len);
     // Only the prefixes written by fold_message
     // are ever read; untouched capacity is never inspected.
@@ -723,9 +880,17 @@ fn prove_impl<const REGISTER_FOLD: bool, const N: usize, C: Challenger>(
     // Each tree owns its fold buffers. Compact layers remain borrowed; no
     // source, coefficient, or whole-tree copy is needed for synchronization.
     let mut local = None;
-    let FoldScratch { cur, next } = match scratch {
+    let FoldScratch {
+        cur,
+        next,
+        reclaimed,
+        in_place,
+    } = match scratch {
         Some(workspace) => workspace,
-        None => local.insert(FoldScratch::allocate(capacity, flock_core::scratch::take_f128)),
+        None => local.insert(FoldScratch::allocate(
+            capacity,
+            flock_core::scratch::take_f128,
+        )),
     };
     p.scratch_setup_ms += elapsed(t);
     for level in (0..log_len).rev() {
@@ -755,6 +920,11 @@ fn prove_impl<const REGISTER_FOLD: bool, const N: usize, C: Challenger>(
             p.equality_ms += elapsed(t);
             let t = Instant::now();
             let v = std::array::from_fn(|j| {
+                #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+                if let Some(endpoints) = first_endpoints {
+                    let (left, right) = endpoints[j];
+                    return Some([left, right, message_infinity(inputs[j], &w, tails[j])]);
+                }
                 Some(if parent_inverse.is_zero() {
                     message::<false>(inputs[j], &w, tails[j])
                 } else {
@@ -807,9 +977,20 @@ fn prove_impl<const REGISTER_FOLD: bool, const N: usize, C: Challenger>(
             if i == 0 {
                 len = h / 2;
                 for j in 0..N {
-                    let [a, b] = &mut cur[j];
+                    let [a, b] = fold_slices(cur, reclaimed, j);
                     pending[j] = fold(inputs[j], &mut a[..len], &mut b[..len], tails[j]);
                 }
+            } else if *in_place {
+                let fold = if parent_inverse.is_zero() {
+                    fold_owned::<false>
+                } else {
+                    fold_owned::<true>
+                };
+                for j in 0..N {
+                    pending[j] =
+                        fold(fold_slices(cur, reclaimed, j), len, r, w.as_ref(), tails[j]);
+                }
+                len /= 2;
             } else {
                 let old_len = len;
                 len /= 2;
@@ -827,9 +1008,18 @@ fn prove_impl<const REGISTER_FOLD: bool, const N: usize, C: Challenger>(
             if k == 0 {
                 inputs[j].at(0)
             } else {
-                (cur[j][0][0], cur[j][1][0])
+                let [a, b] = fold_slices(cur, reclaimed, j);
+                (a[0], b[0])
             }
         });
+        // At the next layer the row products are these two MLE factors,
+        // with its first coordinate selecting a factor and q weighting the
+        // remaining dimensions. Their values at q are the two endpoints of
+        // the next layer's first sumcheck message.
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        if reuse_first_endpoints {
+            first_endpoints = Some(boundaries);
+        }
         for j in 0..N {
             let (a, b) = boundaries[j];
             debug_assert_eq!(claims[j], prefix * a * b);
@@ -851,8 +1041,16 @@ fn prove_impl<const REGISTER_FOLD: bool, const N: usize, C: Challenger>(
         }
         let t = Instant::now();
         drop(children);
-        for tree in &mut trees {
-            tree.release_layer(level);
+        if level > 0 && let Some(buffers) = reclaimed {
+            // The next layer has twice as many factors. Its first binding
+            // needs exactly this layer's length, split across the two lanes.
+            for (tree, buffer) in trees.iter_mut().zip(buffers) {
+                *buffer = tree.take_dense_layer(level).expect("reclaimable dense layer");
+            }
+        } else {
+            for tree in &mut trees {
+                tree.release_layer(level);
+            }
         }
         p.layer_release_ms += elapsed(t);
     }
@@ -868,6 +1066,34 @@ fn prove_impl<const REGISTER_FOLD: bool, const N: usize, C: Challenger>(
     )
 }
 
+/// First weighted-round terms for a block of projected child pairs.
+#[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+pub(crate) fn dense_weighted_core(
+    a: &[F128],
+    b: &[F128],
+    weights: &[F128],
+    recover: bool,
+) -> [F128; 3] {
+    let input = DenseInput::Separate(a, b);
+    if recover {
+        dense_block_message::<true>(input, 0, weights)
+    } else {
+        dense_block_message::<false>(input, 0, weights)
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_feature = "sha3"
+))]
+pub(crate) fn first_weighted_eq(point: &[F128]) -> (SplitEqGhash, bool) {
+    (
+        eq(&point[1..]),
+        point.len() >= MIN_RECOVERY_LOG && !point[0].is_zero(),
+    )
+}
+
 /// One independently checked weighted-Hadamard layer on each of two sides.
 /// This shares the existing native message/fold kernels and a synchronized
 /// challenge sequence without changing the legacy whole-tree entry points.
@@ -879,7 +1105,7 @@ pub(crate) fn prove_weighted_pair<C: Challenger>(
     c: &mut C,
     p: &mut Timings,
 ) -> ([LayerProof; 2], Vec<F128>, [F128; 2]) {
-    prove_weighted(a, b, point, claims, c, p, true, true, None)
+    prove_weighted(a, b, point, claims, c, p, true, true, None, None, None)
 }
 
 pub(crate) fn prove_weighted_pair_bounded<C: Challenger>(
@@ -890,8 +1116,12 @@ pub(crate) fn prove_weighted_pair_bounded<C: Challenger>(
     c: &mut C,
     p: &mut Timings,
     scratch: Option<&mut FoldScratch<2>>,
+    first_endpoints: Option<[[F128; 2]; 2]>,
+    initial_messages: Option<[[F128; 3]; 2]>,
 ) -> ([LayerProof; 2], Vec<F128>, [F128; 2]) {
-    prove_weighted(a, b, point, claims, c, p, false, true, scratch)
+    prove_weighted(
+        a, b, point, claims, c, p, false, true, scratch, first_endpoints, initial_messages,
+    )
 }
 
 #[cfg(test)]
@@ -904,16 +1134,17 @@ pub(crate) fn prove_weighted_single<C: Challenger>(
     p: &mut Timings,
 ) -> (LayerProof, Vec<F128>, F128) {
     let ([proof], next_point, [value]) =
-        prove_weighted([a], [b], point, [claim], c, p, true, true, None);
+        prove_weighted([a], [b], point, [claim], c, p, true, true, None, None, None);
     (proof, next_point, value)
 }
 
+const MIN_RECOVERY_LOG: usize = 8;
+
 fn recovery_inverses(point: &[F128], enabled: bool) -> Vec<F128> {
-    const MIN_ROUND_LOG: usize = 8;
-    if !enabled || point.len() < MIN_ROUND_LOG {
+    if !enabled || point.len() < MIN_RECOVERY_LOG {
         return Vec::new();
     }
-    let eligible = &point[..point.len() - MIN_ROUND_LOG + 1];
+    let eligible = &point[..point.len() - MIN_RECOVERY_LOG + 1];
     let mut inverses = vec![F128::ZERO; eligible.len()];
     let mut product = F128::ONE;
     for (&coordinate, prefix) in eligible.iter().zip(&mut inverses) {
@@ -947,6 +1178,8 @@ fn prove_weighted<const N: usize, C: Challenger>(
     recycle: bool,
     recover_one: bool,
     scratch: Option<&mut FoldScratch<N>>,
+    #[allow(unused_variables)] first_endpoints: Option<[[F128; 2]; N]>,
+    initial_messages: Option<[[F128; 3]; N]>,
 ) -> ([LayerProof; N], Vec<F128>, [F128; N]) {
     let h = 1usize << point.len();
     assert!(a.iter().chain(&b).all(|x| x.len() == h));
@@ -955,9 +1188,17 @@ fn prove_weighted<const N: usize, C: Challenger>(
     let capacity = h / 2;
     let start = Instant::now();
     let mut local = None;
-    let FoldScratch { cur, next } = match scratch {
+    let FoldScratch {
+        cur,
+        next,
+        reclaimed,
+        in_place,
+    } = match scratch {
         Some(workspace) => workspace,
-        None => local.insert(FoldScratch::allocate(capacity, flock_core::scratch::take_f128)),
+        None => local.insert(FoldScratch::allocate(
+            capacity,
+            flock_core::scratch::take_f128,
+        )),
     };
     p.scratch_setup_ms += elapsed(start);
     let mut rounds = std::array::from_fn::<_, N, _>(|_| Vec::with_capacity(point.len()));
@@ -965,12 +1206,19 @@ fn prove_weighted<const N: usize, C: Challenger>(
     let mut prefix = F128::ONE;
     let inverses = recovery_inverses(point, recover_one);
     let mut parent_inverse = inverses.first().copied().unwrap_or(F128::ZERO);
-    let mut pending = if !point.is_empty() {
+    let mut pending = if let Some(core) = initial_messages {
+        core.map(Some)
+    } else if !point.is_empty() {
         let start = Instant::now();
         let weights = eq(&point[1..]);
         p.equality_ms += elapsed(start);
         let start = Instant::now();
         let messages = std::array::from_fn(|j| {
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+            if let Some(endpoints) = first_endpoints {
+                let [left, right] = endpoints[j];
+                return Some([left, right, message_infinity(inputs[j], &weights, tails[j])]);
+            }
             Some(if parent_inverse.is_zero() {
                 message::<false>(inputs[j], &weights, tails[j])
             } else {
@@ -1019,7 +1267,7 @@ fn prove_weighted<const N: usize, C: Challenger>(
         if i == 0 {
             len = h / 2;
             for j in 0..N {
-                let [out_a, out_b] = &mut cur[j];
+                let [out_a, out_b] = fold_slices(cur, reclaimed, j);
                 pending[j] = fold_weighted(
                     inputs[j],
                     &mut out_a[..len],
@@ -1029,6 +1277,22 @@ fn prove_weighted<const N: usize, C: Challenger>(
                     tails[j],
                 );
             }
+        } else if *in_place {
+            let fold = if parent_inverse.is_zero() {
+                fold_owned::<false>
+            } else {
+                fold_owned::<true>
+            };
+            for j in 0..N {
+                pending[j] = fold(
+                    fold_slices(cur, reclaimed, j),
+                    len,
+                    r,
+                    weights.as_ref(),
+                    tails[j],
+                );
+            }
+            len /= 2;
         } else {
             let old = len;
             len /= 2;
@@ -1053,7 +1317,8 @@ fn prove_weighted<const N: usize, C: Challenger>(
         if point.is_empty() {
             inputs[j].at(0)
         } else {
-            (cur[j][0][0], cur[j][1][0])
+            let [a, b] = fold_slices(cur, reclaimed, j);
+            (a[0], b[0])
         }
     });
     for j in 0..N {
@@ -1138,6 +1403,26 @@ mod tests {
         assert_eq!(&actual_b[1..1 + 2 * count], expected_b);
         assert_eq!([actual_a[0], actual_a[2 * count + 1]], [canary; 2]);
         assert_eq!([actual_b[0], actual_b[2 * count + 1]], [canary; 2]);
+
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        if let Input::Separate(a, b) = input {
+            let (mut a_copy, mut b_copy) = (a.to_vec(), b.to_vec());
+            assert_eq!(
+                aarch64::fold_in_place::<false>(
+                    &mut a_copy,
+                    &mut b_copy,
+                    base,
+                    challenge,
+                    &weights
+                ),
+                expected
+            );
+            let end = base + 2 * count;
+            assert_eq!(&a_copy[base..end], expected_a);
+            assert_eq!(&b_copy[base..end], expected_b);
+            assert_eq!((&a_copy[..base], &a_copy[end..]), (&a[..base], &a[end..]));
+            assert_eq!((&b_copy[..base], &b_copy[end..]), (&b[..base], &b[end..]));
+        }
 
         actual_a.fill(canary);
         actual_b.fill(canary);
@@ -1307,6 +1592,16 @@ mod tests {
             Some(&next),
             None,
         );
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        {
+            let mut scratch = [source_a.clone(), source_b.clone()];
+            let got = fold_owned::<true>(
+                scratch.each_mut().map(Vec::as_mut_slice), len, r, Some(&next), Some(tail),
+            );
+            assert_eq!(got, expected);
+            assert_eq!(&scratch[0][..len / 2], expected_a);
+            assert_eq!(&scratch[1][..len / 2], expected_b);
+        }
         assert_eq!((a, b, actual), (expected_a, expected_b, expected));
     }
 
@@ -1348,8 +1643,11 @@ mod tests {
         let boolean_point: Vec<_> = (0..log_rows)
             .map(|i| if i % 2 == 0 { F128::ONE } else { F128::ZERO })
             .collect();
+        let mut zero_first = random_point.clone();
+        zero_first[0] = F128::ZERO;
         for (point, first) in [
             (&random_point, None),
+            (&zero_first, None),
             (&boolean_point, None),
             (&random_point, Some(F128::ONE + random_point[0])),
         ] {
@@ -1363,6 +1661,10 @@ mod tests {
                 first,
             };
             let mut recovered = original.clone();
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+            let mut reuse = original.clone();
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+            let mut projected = original.clone();
             let sources_a = a.each_ref().map(Vec::as_slice);
             let sources_b = b.each_ref().map(Vec::as_slice);
             let complete = prove_weighted(
@@ -1375,6 +1677,8 @@ mod tests {
                 true,
                 false,
                 None,
+                None,
+                None,
             );
             let optimized = prove_weighted(
                 sources_a,
@@ -1386,9 +1690,61 @@ mod tests {
                 false,
                 true,
                 Some(&mut FoldScratch::for_tree(point.len() + 1)),
+                None,
+                None,
             );
             assert_eq!(complete, optimized);
-            assert_eq!(original.sample_f128(), recovered.sample_f128());
+            let next = original.sample_f128();
+            assert_eq!(next, recovered.sample_f128());
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+            {
+                let endpoints = std::array::from_fn(|side| {
+                    [0, 1].map(|parity| {
+                        (0..size / 2).fold(F128::ZERO, |sum, i| {
+                            let row = 2 * i + parity;
+                            sum + row_weight(&point[1..], i) * a[side][row] * b[side][row]
+                        })
+                    })
+                });
+                assert_eq!(
+                    complete,
+                    prove_weighted(
+                        sources_a,
+                        sources_b,
+                        point,
+                        claims,
+                        &mut reuse,
+                        &mut Timings::default(),
+                        false,
+                        true,
+                        Some(&mut FoldScratch::for_tree(point.len() + 1)),
+                        Some(endpoints),
+                        None,
+                    ),
+                );
+                assert_eq!(next, reuse.sample_f128());
+            }
+            #[cfg(all(target_arch = "aarch64", target_feature = "aes", target_feature = "sha3"))]
+            {
+                let (weights, recover) = first_weighted_eq(point);
+                let core = std::array::from_fn(|side| {
+                    let rows = 2 * weights.lo.len();
+                    sources_a[side].chunks_exact(rows)
+                        .zip(sources_b[side].chunks_exact(rows))
+                        .zip(&weights.hi)
+                        .map(|((a, b), &high)| {
+                            dense_weighted_core(a, b, &weights.lo, recover).map(|x| x * high)
+                        })
+                        .fold([F128::ZERO; 3], add)
+                });
+                let with_core = prove_weighted(
+                    sources_a, sources_b, point, claims, &mut projected,
+                    &mut Timings::default(), false, true,
+                    Some(&mut FoldScratch::for_tree(point.len() + 1)), None, Some(core),
+                );
+                assert_eq!(complete, with_core);
+                assert_eq!(next, projected.sample_f128());
+            }
         }
     }
 
@@ -1452,6 +1808,8 @@ mod tests {
         };
         let mut recovered = complete.clone();
         let mut non_register = complete.clone();
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        let mut cached = complete.clone();
         let mut verifier = complete.clone();
         let mut reference_trees = trees();
         let roots = reference_trees.each_ref().map(Tree::root);
@@ -1463,6 +1821,7 @@ mod tests {
             false,
             false,
             None,
+            false,
         );
         let optimized = prove_impl::<true, 2, _>(
             trees().each_mut().map(|tree| tree as &mut dyn Tree),
@@ -1472,6 +1831,7 @@ mod tests {
             false,
             true,
             Some(&mut FoldScratch::for_tree(LOG_LEN)),
+            false,
         );
         let fallback = prove_impl::<false, 2, _>(
             trees().each_mut().map(|tree| tree as &mut dyn Tree),
@@ -1481,6 +1841,21 @@ mod tests {
             false,
             true,
             None,
+            false,
+        );
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        assert_eq!(
+            prove_impl::<true, 2, _>(
+                trees().each_mut().map(|tree| tree as &mut dyn Tree),
+                &mut cached,
+                &mut Timings::default(),
+                true,
+                false,
+                true,
+                Some(&mut FoldScratch::for_tree(LOG_LEN)),
+                true,
+            ),
+            expected,
         );
         assert_eq!(optimized, expected);
         assert_eq!(fallback, expected);
@@ -1492,6 +1867,8 @@ mod tests {
         let extra = complete.sample_f128();
         assert_eq!(recovered.sample_f128(), extra);
         assert_eq!(non_register.sample_f128(), extra);
+        #[cfg(all(target_arch = "aarch64", target_feature = "aes"))]
+        assert_eq!(cached.sample_f128(), extra);
         assert_eq!(verifier.sample_f128(), extra);
     }
 }

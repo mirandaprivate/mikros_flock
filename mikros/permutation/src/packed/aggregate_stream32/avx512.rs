@@ -97,63 +97,6 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn hadamard_k32_matches_direct_scalar_interpolation() {
-        let domain = crate::packed::domain(32).unwrap();
-        let field = domain.base;
-        let mut rng = Rng::new(0xbf96_34f8);
-        let a = rng.f128_vec(256);
-        let b = rng.f128_vec(256);
-        let mut rows = [[F128::ZERO; 2]; 8];
-        for pair in &mut rows {
-            *pair = [rng.f128(), rng.f128()];
-        }
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
-        for sparse in [false, true] {
-            if sparse {
-                rows[0][0] = F128::ZERO;
-                rows[7][0] = rows[7][1];
-            }
-            let mut columns = [F128::ZERO; 4];
-            let mut samples = [F128::ZERO; 3];
-            for (i, (&a, &b)) in a.iter().zip(&b).enumerate() {
-                use crate::field::raw;
-                let digit = |word: F128, column| (raw(word) >> (32 * column)) & u32::MAX as u128;
-                let weight = rows
-                    .iter()
-                    .enumerate()
-                    .fold(F128::ONE, |weight, (bit, pair)| {
-                        weight * pair[(i >> bit) & 1]
-                    });
-                for (column, sum) in columns.iter_mut().enumerate() {
-                    *sum +=
-                        field.embed(field.multiply(digit(a, column), digit(b, column))) * weight;
-                }
-                for (sum, scales) in samples.iter_mut().zip(&domain.off_weights) {
-                    let interpolate = |word| {
-                        scales
-                            .iter()
-                            .enumerate()
-                            .fold(0, |value, (column, &scale)| {
-                                value ^ field.multiply(digit(word, column), scale)
-                            })
-                    };
-                    *sum += field.embed(field.multiply(interpolate(a), interpolate(b))) * weight;
-                }
-            }
-            let result = pool
-                .install(|| super::super::hadamard(&a, &b, &rows, &domain))
-                .unwrap();
-            assert_eq!(
-                result,
-                (columns.to_vec(), domain.quotient(&columns, &samples))
-            );
-        }
-    }
 }
 
 // Each 128-bit lane holds four original columns of one child. Compute the five

@@ -7,6 +7,9 @@ pub(crate) mod coefficient;
 pub(crate) mod domain;
 pub(crate) mod field;
 
+#[cfg(target_arch = "aarch64")]
+mod neon;
+
 use flock_field::F128;
 use rayon::prelude::{
     IndexedParallelIterator, IntoParallelIterator, ParallelIterator, ParallelSlice,
@@ -69,8 +72,8 @@ pub enum Kernel {
     Reference,
     /// Byte-block interpolation and an explicit 64 KiB GF(256) product table.
     Lookup,
-    /// Flock's compressed interpolation table and GFNI/AVX-512 when available.
-    /// Falls back to table multiplication without changing the protocol.
+    /// Flock's compressed interpolation table with GFNI/AVX-512 or ARM NEON.
+    /// Other hosts fall back to table multiplication without changing the protocol.
     Native,
     /// Cache 64 rows and keep four coordinates' accumulators in registers.
     Tiled,
@@ -118,18 +121,30 @@ pub fn carryless_backend() -> &'static str {
     if has_gfni() && std::is_x86_feature_detected!("vpclmulqdq") {
         return "vpclmul-avx512";
     }
+    // The experimental coefficient convolution has no ARM-native backend.
+    #[cfg(target_arch = "aarch64")]
+    return "lookup-fallback";
+    #[cfg(not(target_arch = "aarch64"))]
     native_backend()
 }
 
 /// Which backend the current host can execute (independent of proof data).
 pub fn native_backend() -> &'static str {
-    if has_gfni() {
-        "gfni-avx512"
-    } else {
-        "lookup-fallback"
+    #[cfg(target_arch = "aarch64")]
+    {
+        "arm-neon"
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        if has_gfni() {
+            "gfni-avx512"
+        } else {
+            "lookup-fallback"
+        }
     }
 }
 
+#[cfg(any(test, not(target_arch = "aarch64")))]
 fn has_gfni() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -203,6 +218,90 @@ pub(crate) fn aggregate_groups(
         })
 }
 
+#[cfg(all(test, target_arch = "aarch64"))]
+std::thread_local! {
+    static TENSOR_AGGREGATE_OVERRIDE: std::cell::Cell<Option<bool>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(target_arch = "aarch64")]
+fn tensor_aggregate_requested() -> bool {
+    #[cfg(test)]
+    if let Some(value) = TENSOR_AGGREGATE_OVERRIDE.with(|slot| slot.get()) {
+        return value;
+    }
+    std::env::var_os("MIKROS_HADAMARD_FACTORED_AGGREGATE").is_none_or(|value| value == "1")
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+fn with_tensor_aggregate_override<T>(value: bool, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TENSOR_AGGREGATE_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let _restore = Restore(TENSOR_AGGREGATE_OVERRIDE.with(|slot| slot.replace(Some(value))));
+    run()
+}
+
+/// Explicit arbitrary-pair row tensor, with the first factor at the highest
+/// row-index bit. Generic `aggregate[_groups]` never infers such a tensor from
+/// a weight slice. The original weights remain available to reference/x86
+/// kernels; challenge-dependent factor tables are built inside this call.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn aggregate_groups_tensor(
+    a: &[&[u8]],
+    b: &[&[u8]],
+    high_first: &[[F128; 2]],
+    weights: &[F128],
+    kernel: Kernel,
+    tile_rows: usize,
+) -> Vec<Vec<[u8; 16]>> {
+    assert_eq!(
+        u32::try_from(high_first.len())
+            .ok()
+            .and_then(|n| 1usize.checked_shl(n)),
+        Some(weights.len()),
+        "tensor factors must describe the supplied row count"
+    );
+    #[cfg(target_arch = "aarch64")]
+    if !matches!(kernel, Kernel::Reference | Kernel::Lookup)
+        && !kernel.is_coefficient()
+        && tensor_aggregate_requested()
+    {
+        return neon::aggregate_groups_tensor(a, b, high_first);
+    }
+    aggregate_groups(a, b, weights, kernel, tile_rows)
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn aggregate_tensor(
+    a: &[u8],
+    b: &[u8],
+    high_first: &[[F128; 2]],
+    weights: &[F128],
+    kernel: Kernel,
+) -> Vec<[u8; 16]> {
+    #[cfg(target_arch = "aarch64")]
+    if !matches!(kernel, Kernel::Reference | Kernel::Lookup)
+        && !kernel.is_coefficient()
+        && tensor_aggregate_requested()
+    {
+        assert_eq!(
+            u32::try_from(high_first.len())
+                .ok()
+                .and_then(|n| 1usize.checked_shl(n)),
+            Some(weights.len())
+        );
+        return neon::aggregate_groups_tensor(&[a], &[b], high_first)
+            .pop()
+            .unwrap();
+    }
+    aggregate(a, b, weights, kernel)
+}
+
 /// Generate weights at the unchanged 2048-row worker boundary. Public GF(256)
 /// interpolation tables are built once; each worker calls the same full block
 /// kernel as `aggregate`, including its 64-row register tiles and GFNI path.
@@ -246,6 +345,13 @@ fn add_evaluations_into(left: &mut [[u8; 16]], right: &[[u8; 16]]) {
 fn aggregate_block(a: &[u8], b: &[u8], l: &[F128], kernel: Kernel) -> Vec<[u8; 16]> {
     if kernel == Kernel::Reference {
         return reference_block(a, b, l);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if kernel != Kernel::Lookup {
+        // ARM provides NEON statically. All optimized evaluation-form kernels
+        // share the fused continuation and GF256 consumer; Lookup remains the
+        // independent scalar oracle. The enclosing APIs exclude coefficients.
+        return neon::aggregate_block(a, b, l);
     }
     #[cfg(target_arch = "x86_64")]
     if matches!(

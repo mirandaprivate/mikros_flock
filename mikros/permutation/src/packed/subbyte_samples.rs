@@ -145,6 +145,24 @@ impl Scratch {
     /// accumulator. The final coset point is discarded after aggregation.
     pub(super) fn fill_coefficient_major(&mut self, plan: &Plan<'_>, row: usize) -> &[u8] {
         self.interpolate_pair(plan, row);
+        #[cfg(target_arch = "aarch64")]
+        if plan.children.bits == 4 && matches!(plan.children.degree, 2 | 4) {
+            super::subbyte_convolution::monic_k4_short(
+                &self.left,
+                &self.right,
+                &mut self.convolution,
+            );
+            return &self.convolution;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if plan.children.bits == 2 && matches!(plan.children.degree, 2 | 4) {
+            super::subbyte_convolution::monic_k2_short(
+                &self.left,
+                &self.right,
+                &mut self.convolution,
+            );
+            return &self.convolution;
+        }
         super::subbyte_convolution::convolve(
             &self.left,
             &self.right,
@@ -159,6 +177,7 @@ impl Scratch {
         &self.convolution
     }
 
+    /// Return the complete coset so a native weighting kernel can load full vectors.
     pub(super) fn fill_leaf_constants(&mut self, plan: &Plan<'_>, row: usize) -> &[u8] {
         debug_assert_eq!(plan.children.degree, 1);
         if let Some(interpolation) = &plan.interpolation
@@ -169,7 +188,7 @@ impl Scratch {
                 &mut self.convolution[..plan.kappa],
             )
         {
-            return &self.convolution[..plan.kappa - 1];
+            return &self.convolution[..plan.kappa];
         }
         self.interpolate_pair(plan, row);
         super::subbyte_convolution::leaf_constants(
@@ -178,7 +197,7 @@ impl Scratch {
             plan.tables.products,
             &mut self.convolution,
         );
-        &self.convolution[..plan.kappa - 1]
+        &self.convolution[..plan.kappa]
     }
 
     fn fill_into(&mut self, plan: &Plan<'_>, row: usize, output: Option<&mut [u8]>) {
@@ -238,6 +257,7 @@ mod tests {
             let mut scratch = plan.scratch();
             for row in 0..4 {
                 let actual = scratch.fill_leaf_constants(&plan, row);
+                assert_eq!(actual.len(), kappa);
                 for (&value, weights) in actual.iter().zip(&domain.off_weights) {
                     let mut expected = [0; 2];
                     supplementary_product(&children, &domain, row, weights, &mut expected);

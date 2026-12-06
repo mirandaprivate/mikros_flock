@@ -567,7 +567,18 @@ mod tests {
             .unwrap()
         };
         let (proof, claims) = run(Kernel::Lookup);
-        assert_eq!(run(Kernel::PairAggregate), (proof.clone(), claims.clone()));
+        for kernel in [Kernel::Native, Kernel::PairAggregate] {
+            let (native_proof, native_claims) = run(kernel);
+            assert_eq!(
+                bincode::serialize(&native_proof).unwrap(),
+                bincode::serialize(&proof).unwrap(),
+                "serialized proof changed for {kernel:?}"
+            );
+            assert_eq!(
+                (native_proof, native_claims),
+                (proof.clone(), claims.clone())
+            );
+        }
         let mut replay = challenger();
         bind_statement(
             Shape::new(log_n).unwrap(),

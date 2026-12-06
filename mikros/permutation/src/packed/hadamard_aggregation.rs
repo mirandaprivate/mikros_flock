@@ -10,6 +10,9 @@ use flock_core::{pcs::functional::row_weights, zerocheck::univariate_skip::Split
 use flock_field::F128;
 use std::sync::OnceLock;
 
+#[cfg(target_arch = "aarch64")]
+mod aarch64;
+
 fn plan(bits: usize) -> Option<&'static Plan> {
     static PLANS: [OnceLock<Option<Plan>>; 2] = [const { OnceLock::new() }; 2];
     let index = match bits {
@@ -57,6 +60,8 @@ pub fn hadamard_wide_certificate(
 
 /// Precompute public interpolation and tower-basis tables for Hadamard.
 pub fn warmup_hadamard_small(bits: usize) {
+    #[cfg(target_arch = "aarch64")]
+    aarch64::warmup(bits);
     #[cfg(target_arch = "x86_64")]
     if matches!(bits, 8 | 16) {
         tower_aggregation::warmup_hadamard(&domain(bits).expect("Hadamard field width"));
@@ -82,6 +87,10 @@ pub fn hadamard_small_evaluations(
 ) -> Option<Vec<F128>> {
     if a.len() != b.len() || !a.len().is_power_of_two() || rows.len() != a.len().ilog2() as usize {
         return None;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if matches!(bits, 2 | 4 | 8 | 16) {
+        return aarch64::evaluations(a, b, bits, rows);
     }
     #[cfg(target_arch = "x86_64")]
     if matches!(bits, 8 | 16) {
@@ -129,8 +138,8 @@ mod tests {
             .num_threads(4)
             .build()
             .unwrap();
-        for bits in [2, 4] {
-            if plan(bits).is_none() {
+        for bits in [2, 4, 8, 16] {
+            if !cfg!(target_arch = "aarch64") && plan(bits).is_none() {
                 continue;
             }
             let domain = domain(bits).unwrap();

@@ -9,11 +9,39 @@ use crate::field::{FastField, carryless, from_raw, raw};
 use flock_field::F128;
 use std::sync::OnceLock;
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+mod aarch64;
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+pub(super) use aarch64::EvenOddWeights;
+
 struct Tower {
     field: &'static FastField,
+    #[cfg(any(
+        test,
+        not(all(
+            target_arch = "aarch64",
+            target_feature = "aes",
+            target_endian = "little"
+        ))
+    ))]
     powers: [F128; 4],
     decode: Box<[[u128; 256]]>,
     x64: u32,
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    ))]
+    compose_maps: Vec<[F128; 256]>,
 }
 
 impl Tower {
@@ -40,9 +68,23 @@ impl Tower {
                 let x32 = u128::from(field.reduce_product32(1u64 << 32));
                 return Some(Self {
                     field,
+                    #[cfg(any(
+                        test,
+                        not(all(
+                            target_arch = "aarch64",
+                            target_feature = "aes",
+                            target_endian = "little"
+                        ))
+                    ))]
                     powers,
                     decode,
                     x64: field.multiply(x32, x32) as u32,
+                    #[cfg(all(
+                        target_arch = "aarch64",
+                        target_feature = "aes",
+                        target_endian = "little"
+                    ))]
+                    compose_maps: crate::field::linear_tables(&columns.map(from_raw)),
                 });
             }
         }
@@ -59,6 +101,25 @@ impl Tower {
     }
 
     fn compose(&self, coordinates: [u32; 4]) -> F128 {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "aes",
+            target_endian = "little"
+        ))]
+        {
+            let word = coordinates
+                .into_iter()
+                .enumerate()
+                .fold(0u128, |word, (i, value)| {
+                    word | (u128::from(value) << (32 * i))
+                });
+            crate::field::evaluate_linear(&self.compose_maps, word)
+        }
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_feature = "aes",
+            target_endian = "little"
+        )))]
         coordinates
             .into_iter()
             .enumerate()
@@ -120,6 +181,12 @@ pub(super) struct Weights {
     tower: &'static Tower,
     full: Vec<FourWeights>,
     tail: Vec<[u32; 4]>,
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    ))]
+    compact_quotient: Option<Vec<[u32; 4]>>,
     len: usize,
 }
 
@@ -150,6 +217,15 @@ impl Weights {
         }
     }
 
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    ))]
+    pub(super) fn quotient_coordinates(&self) -> Option<&[[u32; 4]]> {
+        self.compact_quotient.as_deref()
+    }
+
     /// Reduce the unreduced coordinate products of a whole block, then
     /// recompose them in GHASH. For a product x of three 32-bit polynomials,
     /// its low and high words contribute x(lo) + X^64 * x(hi).
@@ -166,26 +242,67 @@ impl Weights {
 /// Online conversion. Call once per equality low table, then share immutably
 /// across all high blocks using that table. No challenge-dependent global cache.
 pub(super) fn prepare(weights: &[F128]) -> Option<Weights> {
+    prepare_internal(weights, false)
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+pub(super) fn prepare_leaf_quotient(weights: &[F128]) -> Option<Weights> {
+    prepare_internal(weights, true)
+}
+
+fn prepare_internal(weights: &[F128], _compact_leaf: bool) -> Option<Weights> {
     let tower = tower()?;
     let mut full = Vec::with_capacity(weights.len() / 4);
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    ))]
+    let mut compact_quotient = _compact_leaf.then(|| Vec::with_capacity(weights.len()));
     let mut chunks = weights.chunks_exact(4);
     for chunk in &mut chunks {
         let coordinates: [[u32; 4]; 4] = std::array::from_fn(|row| tower.decompose(chunk[row]));
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "aes",
+            target_endian = "little"
+        ))]
+        if let Some(compact) = &mut compact_quotient {
+            compact.extend_from_slice(&coordinates);
+        }
         full.push(FourWeights {
             pairs: std::array::from_fn(|pair| {
                 std::array::from_fn(|slot| coordinates[slot / 2][2 * pair + slot % 2] as u64)
             }),
         });
     }
-    let tail = chunks
+    let tail: Vec<_> = chunks
         .remainder()
         .iter()
         .map(|&w| tower.decompose(w))
         .collect();
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    ))]
+    if let Some(compact) = &mut compact_quotient {
+        compact.extend_from_slice(&tail);
+    }
     Some(Weights {
         tower,
         full,
         tail,
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "aes",
+            target_endian = "little"
+        ))]
+        compact_quotient,
         len: weights.len(),
     })
 }
@@ -306,7 +423,25 @@ pub(super) fn block(bytes: &[u8], coefficients_per_row: usize, weights: &Weights
                 16 => Some(pclmul::aggregate::<16>),
                 _ => None,
             };
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "pclmulqdq")))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "aes",
+            target_endian = "little"
+        ))]
+        let specialized: Option<fn(&[u8], &[FourWeights], &mut [[u64; 4]])> =
+            match coefficients_per_row {
+                8 => Some(aarch64::aggregate::<8>),
+                16 => Some(aarch64::aggregate::<16>),
+                _ => None,
+            };
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+            all(
+                target_arch = "aarch64",
+                target_feature = "aes",
+                target_endian = "little"
+            )
+        )))]
         let specialized: Option<fn(&[u8], &[FourWeights], &mut [[u64; 4]])> = None;
         if let Some(aggregate) = specialized {
             aggregate(bytes, &weights.full, &mut products);
@@ -344,6 +479,24 @@ pub(super) fn block(bytes: &[u8], coefficients_per_row: usize, weights: &Weights
         .map(|p| weights.tower.reduce(p))
         .collect()
 }
+
+/// First three degree-two parent columns, evaluated separately on the two
+/// parities of the lowest row coordinate. Each output contains three
+/// consecutive constant/linear coefficient pairs.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+pub(super) fn block_first_three_columns_by_parity(
+    bytes: &[u8],
+    weights: &Weights,
+    column_weights: &EvenOddWeights,
+) -> [[F128; 6]; 2] {
+    aarch64::first_six_by_parity(bytes, column_weights)
+        .map(|sums| sums.map(|coordinates| weights.tower.reduce(coordinates)))
+}
+
 
 #[cfg(all(
     target_arch = "x86_64",

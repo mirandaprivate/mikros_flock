@@ -11,6 +11,8 @@ use crate::tensor::{KAPPA, Kernel};
 
 const ROW_BYTES: usize = KAPPA / 8;
 
+#[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+mod aarch64;
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
@@ -192,11 +194,16 @@ pub(crate) fn pack_projected_pair_with_message_into(
     a_out: &mut Vec<F128>,
     b_out: &mut Vec<F128>,
 ) -> [F128; 2] {
+    #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
+    use BindingTable as ProjectionTable;
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+    use aarch64::CompactBindingTable as ProjectionTable;
+
     assert_eq!(a.len(), b.len());
     assert!(a.len().is_multiple_of(ROW_BYTES));
     let rows = a.len() / ROW_BYTES;
-    let a_table = BindingTable::new(a_weights);
-    let b_table = BindingTable::new(b_weights);
+    let a_table = ProjectionTable::new(a_weights);
+    let b_table = ProjectionTable::new(b_weights);
     let a_storage = crate::inner_product::prepare_output(a_out, rows);
     let b_storage = crate::inner_product::prepare_output(b_out, rows);
     let project = |start: usize,
@@ -218,13 +225,20 @@ pub(crate) fn pack_projected_pair_with_message_into(
             // complete input row per uninitialized output slot.
             unsafe { x86_64::pack_projected_pair_wide(&a_table, &b_table, a, b, a_out, b_out) }
         }
-        #[cfg(not(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "vpclmulqdq",
-            target_feature = "pclmulqdq",
-            target_feature = "sse4.1"
+        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+        {
+            aarch64::project_pair(&a_table, &b_table, a, b, a_out, b_out)
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_vendor = "apple"),
+            all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq",
+                target_feature = "pclmulqdq",
+                target_feature = "sse4.1"
+            )
         )))]
         {
             let mut sums = [F256Unreduced::ZERO; 2];
@@ -247,7 +261,21 @@ pub(crate) fn pack_projected_pair_with_message_into(
         }
     };
     let sums = if rows < 4096 || rayon::current_num_threads() == 1 {
-        project(0, a_storage, b_storage)
+        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+        {
+            a_storage
+                .chunks_mut(1024)
+                .zip(b_storage.chunks_mut(1024))
+                .enumerate()
+                .fold([F256Unreduced::ZERO; 2], |sum, (chunk, (a, b))| {
+                    let tile = project(chunk * 1024, a, b);
+                    [sum[0] ^ tile[0], sum[1] ^ tile[1]]
+                })
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
+        {
+            project(0, a_storage, b_storage)
+        }
     } else {
         a_storage
             .par_chunks_mut(1024)

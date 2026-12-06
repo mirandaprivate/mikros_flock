@@ -12,6 +12,11 @@ use std::sync::OnceLock;
 #[derive(Default)]
 pub(super) struct FingerprintTables(OnceLock<Vec<[F128; 256]>>);
 
+#[cfg(all(test, target_arch = "aarch64"))]
+std::thread_local! {
+    static ARM_FINGERPRINT_MINIMUM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// Form one supplementary product at a time. Each job retains only its
 /// coefficient sums, independently of the number of input rows.
 pub(super) fn aggregate(
@@ -21,6 +26,14 @@ pub(super) fn aggregate(
     powers: &[F128],
     fingerprint_tables: &FingerprintTables,
 ) -> Vec<F128> {
+    #[cfg(target_arch = "aarch64")]
+    if matches!(children.bits, 8 | 16) && children.degree <= 2 {
+        // Interpolate all supplementary nodes together, then fold coefficient
+        // bits against the same online equality weights. This reuses the
+        // existing bounded tile implementation and public CosetPlan instead
+        // of repeating a small-field interpolation for each node and row.
+        return super::small_samples::aggregate_streamed(children, domain, point, powers);
+    }
     let rows = children.count / (2 * domain.kappa);
     let degree = 2 * children.degree;
     let count = domain.off_weights.len() * degree;
@@ -28,9 +41,9 @@ pub(super) fn aggregate(
     debug_assert_eq!(rows, eq.lo.len() * eq.hi.len());
     let blocks_per_job = eq.hi.len().div_ceil(rayon::current_num_threads());
     if subbyte_samples::enabled(children) {
-        // On the measured AVX2 path, evaluating the already-interpolated
-        // children is cheaper than materializing high-degree products.
-        // Native GFNI already multiplies many GF(256) coefficients at once.
+        // At the architecture-specific crossover, evaluating the interpolated
+        // children avoids materializing long products. Short ARM layers use
+        // the NEON coefficient convolution; native GFNI retains its policy.
         if use_fingerprint_products(children) {
             return aggregate_fingerprint(children, domain, &eq, powers, fingerprint_tables);
         }
@@ -111,10 +124,109 @@ fn use_fingerprint_products(children: &Polys) -> bool {
             && std::is_x86_feature_detected!("avx2")
             && !std::is_x86_feature_detected!("gfni")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        #[cfg(test)]
+        if let Some(degree) = ARM_FINGERPRINT_MINIMUM.with(|value| value.get()) {
+            return children.degree >= degree;
+        }
+        // Whole-proof sweeps on M3 favor coefficients below degree eight and
+        // fingerprint products above it. Require hardware wide-field multiply.
+        cfg!(target_feature = "aes") && children.degree >= 8
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = children;
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod arm_tuning_tests {
+    use super::ARM_FINGERPRINT_MINIMUM;
+    use crate::{
+        bits::PackedBits,
+        field::{SmallField, raw},
+        packed, permutation,
+    };
+    use flock_core::challenger::{Challenger, FsChallenger};
+    use flock_field::test_rng::Rng;
+    use std::{hint::black_box, time::Instant};
+
+    #[test]
+    #[ignore = "whole permutation fingerprint/coset strategy comparison; run sequentially"]
+    fn microbench_arm_fingerprint_degree_sweep() {
+        let n = 1 << 20;
+        let mut order_rng = Rng::new(97 ^ 0xe871_9739_b055_8619);
+        let order = order_rng.permutation(n);
+        let modes = [usize::MAX, 2, 4, 8, 16, 32];
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .stack_size(8 << 20)
+            .build()
+            .unwrap()
+            .install(|| {
+                for bits in [1, 2, 4] {
+                    let field = SmallField::for_width(bits).unwrap();
+                    let mut rng = Rng::new(97);
+                    let left: Vec<_> = (0..n).map(|_| raw(rng.f128()) & field.mask()).collect();
+                    let right: Vec<_> = order.iter().map(|&i| left[i]).collect();
+                    let mut binding = blake3::Hasher::new();
+                    for side in [&left, &right] {
+                        for value in side {
+                            binding.update(&value.to_le_bytes());
+                        }
+                    }
+                    let digest = binding.finalize();
+                    let source = permutation::prepare(
+                        PackedBits::from_fn_parallel(n, bits, |i| left[i]).unwrap(),
+                        PackedBits::from_fn_parallel(n, bits, |i| right[i]).unwrap(),
+                    )
+                    .unwrap();
+                    let mut samples: [Vec<f64>; 6] = std::array::from_fn(|_| Vec::new());
+                    let mut expected = None;
+                    for round in 0..7 {
+                        let indices: Vec<_> = if round % 2 == 0 {
+                            (0..6).collect()
+                        } else {
+                            (0..6).rev().collect()
+                        };
+                        for index in indices {
+                            ARM_FINGERPRINT_MINIMUM.with(|value| value.set(Some(modes[index])));
+                            crate::tree_pool::clear_all();
+                            flock_core::scratch::clear();
+                            let mut prover =
+                                FsChallenger::new(b"mikros-untagged-permutation-n20-v1");
+                            prover.observe_bytes(digest.as_bytes());
+                            let mut verifier = prover.clone();
+                            let start = Instant::now();
+                            let prepared = packed::prepare_bounded(black_box(&source)).unwrap();
+                            let (proof, claims, _) =
+                                packed::prove_bounded_compact(prepared, &mut prover).unwrap();
+                            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                            assert_eq!(
+                                packed::verify(source.statement(), &proof, &mut verifier).unwrap(),
+                                claims
+                            );
+                            let successor = prover.sample_f128();
+                            assert_eq!(successor, verifier.sample_f128());
+                            let receipt = (bincode::serialize(&proof).unwrap(), successor);
+                            assert_eq!(expected.get_or_insert(receipt.clone()), &receipt);
+                            if round >= 2 {
+                                samples[index].push(elapsed);
+                            }
+                        }
+                    }
+                    ARM_FINGERPRINT_MINIMUM.with(|value| value.set(None));
+                    for (mode, mut values) in modes.into_iter().zip(samples) {
+                        values.sort_by(f64::total_cmp);
+                        eprintln!(
+                            "fingerprint_sweep bits={bits} minimum_degree={} median_ms={:.6}",
+                            mode, values[2]
+                        );
+                    }
+                }
+            });
     }
 }
 
@@ -162,6 +274,25 @@ fn aggregate_fingerprint(
         || plan.scratch(),
         |scratch, row, a, b| {
             let (left, right) = scratch.interpolate_pair(&plan, row);
+            #[cfg(all(
+                target_arch = "aarch64",
+                target_feature = "aes",
+                target_endian = "little"
+            ))]
+            match (kappa, degree) {
+                (32, 8) => return evaluate_coset_arm::<32, 8>(tables, constant, left, right, a, b),
+                (32, 16) => {
+                    return evaluate_coset_arm::<32, 16>(tables, constant, left, right, a, b);
+                }
+                (64, 8) => return evaluate_coset_arm::<64, 8>(tables, constant, left, right, a, b),
+                (64, 16) => {
+                    return evaluate_coset_arm::<64, 16>(tables, constant, left, right, a, b);
+                }
+                (64, 32) => {
+                    return evaluate_coset_arm::<64, 32>(tables, constant, left, right, a, b);
+                }
+                _ => {}
+            }
             a.fill(constant);
             b.fill(constant);
             // Consume one 4 KiB coefficient table before moving to the
@@ -182,12 +313,66 @@ fn aggregate_fingerprint(
     )
 }
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+/// Keep four evaluation columns per child in registers across all
+/// coefficients, then write their accumulated values once.
+fn evaluate_coset_arm<const COLUMNS: usize, const DEGREE: usize>(
+    tables: &[[F128; 256]],
+    constant: F128,
+    left: &[u8],
+    right: &[u8],
+    a: &mut [F128],
+    b: &mut [F128],
+) {
+    use core::arch::aarch64::{veorq_u64, vld1q_u64, vst1q_u64};
+
+    let left: &[[u8; COLUMNS]; DEGREE] = left.as_chunks::<COLUMNS>().0.try_into().unwrap();
+    let right: &[[u8; COLUMNS]; DEGREE] = right.as_chunks::<COLUMNS>().0.try_into().unwrap();
+    let tables: &[[F128; 256]; DEGREE] = tables.try_into().unwrap();
+    assert_eq!((a.len(), b.len()), (COLUMNS, COLUMNS));
+    // SAFETY: the checked shape supplies COLUMNS initialized, writable F128s
+    // per side. Every byte indexes one full F128 in its coefficient map.
+    unsafe {
+        let constant = vld1q_u64((&constant as *const F128).cast());
+        for first in (0..COLUMNS).step_by(4) {
+            let mut sums_a = [constant; 4];
+            let mut sums_b = [constant; 4];
+            for d in 0..DEGREE {
+                let table = tables[d].as_ptr();
+                for lane in 0..4 {
+                    let column = first + lane;
+                    let x = vld1q_u64(table.add(usize::from(left[d][column])).cast());
+                    let y = vld1q_u64(table.add(usize::from(right[d][column])).cast());
+                    sums_a[lane] = veorq_u64(sums_a[lane], x);
+                    sums_b[lane] = veorq_u64(sums_b[lane], y);
+                }
+            }
+            for lane in 0..4 {
+                vst1q_u64(a.as_mut_ptr().add(first + lane).cast(), sums_a[lane]);
+                vst1q_u64(b.as_mut_ptr().add(first + lane).cast(), sums_b[lane]);
+            }
+        }
+    }
+}
+
 fn aggregate_fingerprint_rows<S>(
     eq: &SplitEqGhash,
     kappa: usize,
     scratch: impl Fn() -> S + Sync,
     evaluate: impl Fn(&mut S, usize, &mut [F128], &mut [F128]) + Sync,
 ) -> Vec<F128> {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "aes",
+        target_endian = "little"
+    ))]
+    if kappa == 32 {
+        return aggregate_fingerprint_k4_arm(eq, scratch, evaluate);
+    }
     let blocks_per_job = eq.hi.len().div_ceil(rayon::current_num_threads());
     eq.hi
         .par_chunks(blocks_per_job)
@@ -228,8 +413,76 @@ fn aggregate_fingerprint_rows<S>(
         .collect()
 }
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "aes",
+    target_endian = "little"
+))]
+fn aggregate_fingerprint_k4_arm<S>(
+    eq: &SplitEqGhash,
+    scratch: impl Fn() -> S + Sync,
+    evaluate: impl Fn(&mut S, usize, &mut [F128], &mut [F128]) + Sync,
+) -> Vec<F128> {
+    use flock_field::gf2_128::aarch64::{WideNeon, mul_q, wide_mul_unreduced_q};
+    use std::arch::aarch64::vld1q_u64;
+
+    const COLUMNS: usize = 32;
+    const SAMPLES: usize = COLUMNS - 1;
+    let blocks_per_job = eq.hi.len().div_ceil(rayon::current_num_threads());
+    eq.hi
+        .par_chunks(blocks_per_job)
+        .enumerate()
+        .map(|(job, high_weights)| {
+            let mut sums = [F256Unreduced::ZERO; SAMPLES];
+            let mut scratch = scratch();
+            let mut left = [F128::ZERO; COLUMNS];
+            let mut right = [F128::ZERO; COLUMNS];
+            // SAFETY: each F128 is a pair of initialized u64s. The output
+            // buffers cover all columns; the quotient uses all but the last.
+            unsafe {
+                let mut products = [WideNeon::zero(); SAMPLES];
+                for (block, &high) in high_weights.iter().enumerate() {
+                    if high.is_zero() {
+                        continue;
+                    }
+                    products.fill(WideNeon::zero());
+                    let start = (job * blocks_per_job + block) * eq.lo.len();
+                    for (offset, weight) in eq.lo.iter().enumerate() {
+                        if weight.is_zero() {
+                            continue;
+                        }
+                        let w = vld1q_u64((weight as *const F128).cast());
+                        evaluate(&mut scratch, start + offset, &mut left, &mut right);
+                        for ((sum, a), b) in products.iter_mut().zip(&left).zip(&right) {
+                            let a = vld1q_u64((a as *const F128).cast());
+                            let b = vld1q_u64((b as *const F128).cast());
+                            sum.xor_assign(wide_mul_unreduced_q(mul_q(a, b), w));
+                        }
+                    }
+                    for (sum, &product) in sums.iter_mut().zip(&products) {
+                        *sum ^= product.reduce().mul_unreduced(high);
+                    }
+                }
+            }
+            sums
+        })
+        .reduce(
+            || [F256Unreduced::ZERO; SAMPLES],
+            |mut left, right| {
+                for (sum, value) in left.iter_mut().zip(right) {
+                    *sum ^= value;
+                }
+                left
+            },
+        )
+        .into_iter()
+        .map(F256Unreduced::reduce)
+        .collect()
+}
+
 pub(super) fn reuse_highest_coefficient(children: &Polys) -> bool {
     children.degree == 1
+        || (cfg!(target_arch = "aarch64") && children.degree <= 4)
         || (cfg!(all(target_arch = "x86_64", target_feature = "gfni"))
             && matches!(children.bits, 1 | 2))
 }
@@ -287,14 +540,19 @@ pub(super) fn columns_and_samples(
         .map(|value| powers[degree] + value * powers[retained])
         .collect();
     if children.degree == 1 {
+        // The ARM K1 and K4 leaf folds can load complete 16-byte vectors.
+        // The final coset lane is dropped when adding the constants below.
+        let full =
+            cfg!(target_arch = "aarch64") && point.len() >= 6 && matches!(children.bits, 1 | 4);
+        let count = if full { kappa } else { kappa - 1 };
         let constants = accumulate_packed_subbyte(
             children.bits,
             point,
             &eq,
-            kappa - 1,
+            count,
             domain.field.base.basis(),
             || plan.scratch(),
-            |scratch, row| scratch.fill_leaf_constants(&plan, row),
+            |scratch, row| &scratch.fill_leaf_constants(&plan, row)[..count],
         );
         for (sample, value) in samples.iter_mut().zip(constants) {
             *sample += value;
@@ -414,7 +672,13 @@ fn factor_weights(bits: usize, count: usize, single_block: bool) -> bool {
             && std::is_x86_feature_detected!("avx512f")
             && std::is_x86_feature_detected!("avx512bw")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Pairing rows shares NEON accumulator traffic; split/join is paid
+        // once per low block instead of once for every equality weight.
+        matches!(bits, 2 | 4) || (bits == 1 && (count <= 512 || single_block))
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let _ = (bits, count, single_block);
         false
@@ -442,6 +706,11 @@ fn accumulate_packed_subbyte<S>(
         if factor_weights(bits, count, n_hi == 0) {
             let factored = SplitEqGhash::with_n_hi(point, n_hi);
             let pair_rows = matches!(bits, 1 | 2 | 4);
+            if cfg!(target_arch = "aarch64") && bits == 4 && count == 32 {
+                return accumulate_factored_rows::<S, true>(
+                    &factored, count, pair_rows, scratch, fill,
+                );
+            }
             return accumulate_factored(&factored, count, pair_rows, scratch, fill);
         }
     }
@@ -449,6 +718,16 @@ fn accumulate_packed_subbyte<S>(
 }
 
 pub(super) fn accumulate_factored<S>(
+    eq: &SplitEqGhash,
+    count: usize,
+    pair_rows: bool,
+    scratch: impl Fn() -> S + Sync,
+    fill: impl for<'a> Fn(&'a mut S, usize) -> &'a [u8] + Sync,
+) -> Vec<F128> {
+    accumulate_factored_rows::<S, false>(eq, count, pair_rows, scratch, fill)
+}
+
+fn accumulate_factored_rows<S, const QUAD: bool>(
     eq: &SplitEqGhash,
     count: usize,
     pair_rows: bool,
@@ -467,9 +746,30 @@ pub(super) fn accumulate_factored<S>(
         .filter(|(_, weight)| !weight.is_zero())
         .map(|(i, weight)| (i, Tower::weight_coordinates(weight)))
         .collect();
-    let accumulate_low = |inner: &mut Tower, first: &mut S, second: &mut Option<S>, start| {
+    let accumulate_low = |inner: &mut Tower,
+                          first: &mut S,
+                          second: &mut Option<S>,
+                          extra: &mut Option<[S; 2]>,
+                          start| {
         if let Some(second) = second.as_mut() {
-            let (pairs, tail) = low.as_chunks::<2>();
+            let rows = if let Some([third, fourth]) = extra.as_mut() {
+                let (quads, tail) = low.as_chunks::<4>();
+                for &[(a, wa), (b, wb), (c, wc), (d, wd)] in quads {
+                    inner.add_quad_coordinates(
+                        [
+                            fill(first, start + a),
+                            fill(second, start + b),
+                            fill(third, start + c),
+                            fill(fourth, start + d),
+                        ],
+                        [wa, wb, wc, wd],
+                    );
+                }
+                tail
+            } else {
+                &low
+            };
+            let (pairs, tail) = rows.as_chunks::<2>();
             for &[(a, wa), (b, wb)] in pairs {
                 inner.add_pair_coordinates(fill(first, start + a), wa, fill(second, start + b), wb);
             }
@@ -486,7 +786,13 @@ pub(super) fn accumulate_factored<S>(
         // The full row tensor already fits in the low block. Keep the
         // wide upper binary layers in that one accumulator and join once.
         let mut inner = Tower::new(count);
-        accumulate_low(&mut inner, &mut scratch(), &mut pair_rows.then(&scratch), 0);
+        accumulate_low(
+            &mut inner,
+            &mut scratch(),
+            &mut pair_rows.then(&scratch),
+            &mut QUAD.then(|| [scratch(), scratch()]),
+            0,
+        );
         return inner.into_sums();
     }
     let blocks_per_job = eq.hi.len().div_ceil(rayon::current_num_threads());
@@ -497,13 +803,14 @@ pub(super) fn accumulate_factored<S>(
         .map(|(job, high_weights)| {
             let mut sums = vec![F256Unreduced::ZERO; count];
             let (mut first, mut second) = (scratch(), pair_rows.then(&scratch));
+            let mut extra = QUAD.then(|| [scratch(), scratch()]);
             for (block, &high) in high_weights.iter().enumerate() {
                 if high.is_zero() {
                     continue;
                 }
                 let start = (job * blocks_per_job + block) * eq.lo.len();
                 let mut inner = Tower::new(count);
-                accumulate_low(&mut inner, &mut first, &mut second, start);
+                accumulate_low(&mut inner, &mut first, &mut second, &mut extra, start);
                 for (sum, coefficient) in sums.iter_mut().zip(inner.into_sums()) {
                     *sum ^= coefficient.mul_unreduced(high);
                 }

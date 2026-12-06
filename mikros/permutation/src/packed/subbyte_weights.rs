@@ -12,6 +12,10 @@ impl Accumulator {
         if vectorize && std::is_x86_feature_detected!("avx2") {
             return Self::Tower(super::subbyte_weight_tower::Accumulator::new(count));
         }
+        #[cfg(target_arch = "aarch64")]
+        if vectorize && arm_tower_enabled(count) {
+            return Self::Tower(super::subbyte_weight_tower::Accumulator::new(count));
+        }
         let _ = vectorize;
         Self::Scalar(vec![F128::ZERO; count])
     }
@@ -48,10 +52,31 @@ impl Accumulator {
     }
 }
 
+// Complete add/split/join measurements favor NEON for the short leaf vectors.
+// Wide coefficient sums retain Scalar: extra tower traffic and the final join
+// outweigh the vector multiply savings at those sizes.
+#[cfg(target_arch = "aarch64")]
+fn arm_tower_enabled(count: usize) -> bool {
+    count <= 128
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::field::FastField;
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn arm_dispatch_retains_scalar_reference_and_wide_fallback() {
+        for count in [0, 1, 31, 63, 127, 128, 129, 254, 384, 16_256] {
+            assert!(matches!(
+                Accumulator::new(count, false),
+                Accumulator::Scalar(_)
+            ));
+            let candidate = Accumulator::new(count, true);
+            assert_eq!(matches!(candidate, Accumulator::Tower(_)), count <= 128);
+        }
+    }
 
     #[test]
     fn weighted_coefficients_match_scalar_with_partial_tiles() {
